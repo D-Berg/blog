@@ -1,0 +1,5 @@
+deploy: 
+	zig build -Doptimize=ReleaseFast -Dtarget="x86_64-linux-gnu"
+	rsync -zvhP -e 'ssh' zig-out/bin/blog root@138.199.144.11:~/
+
+

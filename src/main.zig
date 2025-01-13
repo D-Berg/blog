@@ -15,7 +15,10 @@ const ADDRESS = switch (builtin.mode) {
     else  => "0.0.0.0"
 };
 
-const PORT = 8000;
+const PORT = switch (builtin.mode) {
+    .Debug => 8000,
+    else => 80
+};
 
 var server_instance: ?*httpz.Server(void) = null;
 

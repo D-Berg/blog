@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub fn build(b: *std.Build) void {
+pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
@@ -16,8 +16,54 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const options = b.addOptions();
+
+    var article_names = std.ArrayList([]const u8).init(b.allocator);
+    defer article_names.deinit();
+
+    var article_contents = std.ArrayList([]const u8).init(b.allocator);
+    defer article_contents.deinit();
+
+    const parent_dir = "src/public/articles";
+    var dir = try std.fs.cwd().openDir("src/public/articles", .{ .iterate = true });
+    defer dir.close();
+
+    var dir_iterator = dir.iterate();
+
+    while (try dir_iterator.next()) |entry| {
+        if (entry.kind != .file) continue;
+
+        const path = entry.name;
+        std.debug.print("adding article {s}\n", .{path});
+
+        const file = try std.fs.cwd().openFile(b.pathJoin(&.{ parent_dir, path }), .{});
+        defer file.close();
+
+        const stat = try file.stat();
+        const content = try file.readToEndAlloc(b.allocator, stat.size);
+        // defer b.allocator.free(content);
+
+        const maybe_name_idx = std.mem.indexOfAny(u8, path, ".");
+
+        if (maybe_name_idx) |idx| {
+
+            const name = path[0..idx];
+
+            try article_names.append(name);
+
+            std.log.debug("{s}", .{content});
+            try article_contents.append(content[0..]);
+        }
+
+    }
+
+    options.addOption([]const []const u8, "names", article_names.items);
+    options.addOption([]const []const u8, "body", article_contents.items);
+
     // the executable from your call to b.addExecutable(...)
     exe.root_module.addImport("httpz", httpz.module("httpz"));
+
+    exe.root_module.addOptions("articles", options);
 
     b.installArtifact(exe);
 

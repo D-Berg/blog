@@ -10,11 +10,7 @@ const css = @embedFile("public/styles.css");
 
 const builtin = @import("builtin");
 
-const ADDRESS = switch (builtin.mode) {
-    .Debug => "127.0.0.1", // Localhost
-    else  => "0.0.0.0"
-};
-
+const ADDRESS = "0.0.0.0";
 const PORT = switch (builtin.mode) {
     .Debug => 8000,
     else => 80
@@ -32,7 +28,7 @@ pub fn main() !void {
     // a void handler, we pass a void value: i.e. {}.
     var server = try httpz.Server(void).init(allocator, .{
         .address = ADDRESS,
-        .port = 8000,
+        .port = PORT,
         .workers = .{ .count = 8 },
     }, {});
     defer server.deinit();

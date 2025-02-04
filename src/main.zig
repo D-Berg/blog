@@ -3,9 +3,27 @@ const log = std.log.scoped(.@"server");
 const httpz = @import("httpz");
 const Allocator = std.mem.Allocator;
 
-const path = "public/index.html";
-const greeting = @embedFile(path);
-const lorem = @embedFile("public/lorem.html");
+const articles = @import("articles");
+
+const EmbeddedAsset = struct {
+    []const u8,
+    []const u8,
+};
+
+const embeddedFilesMap = std.StaticStringMap([]const u8).initComptime(genMap());
+
+fn genMap() [articles.body.len]EmbeddedAsset {
+    var embassets: [articles.body.len]EmbeddedAsset = undefined;
+    comptime var i = 0;
+    inline for (articles.names, articles.body) |name, body| {
+        embassets[i][0] = name;
+        embassets[i][1] = body;
+        i += 1;
+    }
+    return embassets;
+}
+
+const index_html = @embedFile("public/index.html");
 const css = @embedFile("public/styles.css");
 
 const builtin = @import("builtin");
@@ -22,6 +40,10 @@ pub fn main() !void {
 
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     const allocator = gpa.allocator();
+
+    for (embeddedFilesMap.keys()) |key| {
+        log.debug("key = {s}", .{key});
+    }
 
     // We pass a "void" handler. This is the simplest, but limits what we can do
     // The last parameter is an instance of our handler. Since we have
@@ -43,8 +65,8 @@ pub fn main() !void {
     // examples, we aren't using it.
     // Other support methods: post, put, delete, head, trace, options and all
     router.get("/", index, .{});
-    router.get("/text", text, .{});
     router.get("/styles.css", style, .{});
+    router.get(":article", getArticle, .{});
 
     std.debug.print("listening http://{s}:{d}/\n", .{ADDRESS, PORT});
 
@@ -57,16 +79,22 @@ pub fn main() !void {
 
 fn index(_: *httpz.Request, res: *httpz.Response) !void {
     log.debug("requested index", .{});
-    res.body = greeting;
+    res.body = index_html;
 }
 
+fn getArticle(req: *httpz.Request, res: *httpz.Response) !void {
+    if (req.param("article")) |name| {
+
+        _ = name;
+        
+
+    } else {
+        res.status = 69;
+    }
+}
 
 fn style(_: *httpz.Request, res: *httpz.Response) !void {
     log.debug("requested stylesheet", .{});
     res.content_type = .CSS;
     res.body = css;
-}
-
-fn text(_: *httpz.Request, res: *httpz.Response) !void {
-    res.body = lorem;
 }

@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) !void {
 
         const stat = try file.stat();
         const content = try file.readToEndAlloc(b.allocator, stat.size);
-        // defer b.allocator.free(content);
+        defer b.allocator.free(content);
 
         const maybe_name_idx = std.mem.indexOfAny(u8, path, ".");
 
@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) !void {
             try article_names.append(name);
 
             std.log.debug("{s}", .{content});
-            try article_contents.append(content[0..]);
+            try article_contents.append(b.dupe(content[0..]));
         }
 
     }
@@ -62,8 +62,8 @@ pub fn build(b: *std.Build) !void {
 
     // the executable from your call to b.addExecutable(...)
     exe.root_module.addImport("httpz", httpz.module("httpz"));
-
     exe.root_module.addOptions("articles", options);
+    exe.step.dependOn(&options.step);
 
     b.installArtifact(exe);
 

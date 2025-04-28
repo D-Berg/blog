@@ -1,10 +1,12 @@
 .{
-    .name = "blog",
+    .name = .blog,
     .version = "0.0.0",
+    .fingerprint = 0xc015514302e65a8c,
+    .minimum_zig_version = "0.14.0",
     .dependencies = .{
         .httpz = .{
-            .url = "git+https://github.com/karlseguin/http.zig?ref=master#461ed22a82294456f895debe7e83f515aba48f8c",
-            .hash = "1220bc8c725958787f24c69f011cd68455afd4eb777940b59872b03fbe0afb17a0c1",
+            .url = "git+https://github.com/karlseguin/http.zig?ref=master#163fd691f46e222d3aa9d15831f7128ce55a58bc",
+            .hash = "httpz-0.0.0-PNVzrA63BgDRcEWrLJ0p9VGOK5ib-neHf2RN0SoueEMR",
         },
     },
     .paths = .{

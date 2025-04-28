@@ -3,6 +3,10 @@ const log = std.log.scoped(.@"server");
 const httpz = @import("httpz");
 const Allocator = std.mem.Allocator;
 
+pub const std_options: std.Options = .{
+    .log_level = .info,
+};
+
 const articles = @import("articles");
 
 const EmbeddedAsset = struct {
@@ -28,11 +32,9 @@ const css = @embedFile("public/styles.css");
 
 const builtin = @import("builtin");
 
+
 const ADDRESS = "0.0.0.0";
-const PORT = switch (builtin.mode) {
-    .Debug => 8000,
-    else => 80
-};
+const PORT = 6969;
 
 var server_instance: ?*httpz.Server(void) = null;
 
@@ -59,7 +61,7 @@ pub fn main() !void {
     // see 09_shutdown.zig for how to to break server.listen with an interrupt
     defer server.stop();
 
-    var router = server.router(.{});
+    var router = try server.router(.{});
 
     // Register routes. The last parameter is a Route Config. For these basic
     // examples, we aren't using it.
@@ -68,7 +70,7 @@ pub fn main() !void {
     router.get("/styles.css", style, .{});
     router.get(":article", getArticle, .{});
 
-    std.debug.print("listening http://{s}:{d}/\n", .{ADDRESS, PORT});
+    log.info("listening http://{s}:{d}/\n", .{ADDRESS, PORT});
 
     // Starts the server, this is blocking.
     server_instance = &server;
@@ -77,24 +79,27 @@ pub fn main() !void {
 
 }
 
-fn index(_: *httpz.Request, res: *httpz.Response) !void {
-    log.debug("requested index", .{});
+fn index(req: *httpz.Request, res: *httpz.Response) !void {
+    const addr = req.conn.address;
+    log.info("{} requested index", .{addr});
     res.body = index_html;
 }
 
 fn getArticle(req: *httpz.Request, res: *httpz.Response) !void {
+    const addr = req.conn.address;
     if (req.param("article")) |name| {
 
-        _ = name;
-        
+        log.info("{} requested article {s}", .{addr, name});
 
     } else {
+
+        log.err("{} requested no article", .{addr});
         res.status = 69;
+
     }
 }
 
 fn style(_: *httpz.Request, res: *httpz.Response) !void {
-    log.debug("requested stylesheet", .{});
     res.content_type = .CSS;
     res.body = css;
 }

@@ -106,6 +106,8 @@ fn style(_: *httpz.Request, res: *httpz.Response) !void {
     res.body = css;
 }
 
+
+/// Logs the client ip and port forwarded by caddy
 fn logClient(req: *httpz.Request) void {
 
     if (req.header("x-forwarded-for")) |origin| {

@@ -1,4 +1,7 @@
 const std = @import("std");
+const Build = std.Build;
+const Options = Build.Step.Options;
+const log = std.log.scoped(.@"build");
 
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
@@ -18,47 +21,7 @@ pub fn build(b: *std.Build) !void {
 
     const options = b.addOptions();
 
-    var article_names = std.ArrayList([]const u8).init(b.allocator);
-    defer article_names.deinit();
-
-    var article_contents = std.ArrayList([]const u8).init(b.allocator);
-    defer article_contents.deinit();
-
-    const parent_dir = "src/public/articles";
-    var dir = try std.fs.cwd().openDir("src/public/articles", .{ .iterate = true });
-    defer dir.close();
-
-    var dir_iterator = dir.iterate();
-
-    while (try dir_iterator.next()) |entry| {
-        if (entry.kind != .file) continue;
-
-        const path = entry.name;
-        std.debug.print("adding article {s}\n", .{path});
-
-        const file = try std.fs.cwd().openFile(b.pathJoin(&.{ parent_dir, path }), .{});
-        defer file.close();
-
-        const stat = try file.stat();
-        const content = try file.readToEndAlloc(b.allocator, stat.size);
-        defer b.allocator.free(content);
-
-        const maybe_name_idx = std.mem.indexOfAny(u8, path, ".");
-
-        if (maybe_name_idx) |idx| {
-
-            const name = path[0..idx];
-
-            try article_names.append(name);
-
-            std.log.debug("{s}", .{content});
-            try article_contents.append(b.dupe(content[0..]));
-        }
-
-    }
-
-    options.addOption([]const []const u8, "names", article_names.items);
-    options.addOption([]const []const u8, "body", article_contents.items);
+    try embedDirectory(b, options, "src/public/articles");
 
     // the executable from your call to b.addExecutable(...)
     exe.root_module.addImport("httpz", httpz.module("httpz"));
@@ -88,4 +51,51 @@ pub fn build(b: *std.Build) !void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_exe_unit_tests.step);
+}
+
+fn embedDirectory(b: *Build, options: *Options, dir_name: []const u8) !void {
+
+    // keys
+    var article_names = std.ArrayList([]const u8).init(b.allocator);
+    defer article_names.deinit();
+
+    // values
+    var article_contents = std.ArrayList([]const u8).init(b.allocator);
+    defer article_contents.deinit();
+
+    var dir = try std.fs.cwd().openDir(dir_name, .{ .iterate = true });
+    defer dir.close();
+
+    var dir_iterator = dir.iterate();
+
+    while (try dir_iterator.next()) |entry| {
+        if (entry.kind != .file) continue;
+
+        const path = entry.name;
+
+        const file = try std.fs.cwd().openFile(b.pathJoin(&.{ dir_name, path }), .{});
+        defer file.close();
+
+        const stat = try file.stat();
+        const content = try file.readToEndAlloc(b.allocator, stat.size);
+        defer b.allocator.free(content);
+
+        const maybe_name_idx = std.mem.indexOfAny(u8, path, ".");
+
+        if (maybe_name_idx) |idx| {
+
+            const name = path[0..idx];
+
+            log.info("adding article: {s}", .{name});
+            try article_names.append(name);
+
+            // log.info("{s}", .{content});
+            try article_contents.append(b.dupe(content[0..]));
+        }
+
+    }
+
+    options.addOption([]const []const u8, "names", article_names.items);
+    options.addOption([]const []const u8, "body", article_contents.items);
+
 }

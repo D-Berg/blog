@@ -10,8 +10,8 @@ pub const std_options: std.Options = .{
 const articles = @import("articles");
 
 const EmbeddedAsset = struct {
-    []const u8,
-    []const u8,
+    []const u8, // key
+    []const u8, // value
 };
 
 const embeddedFilesMap = std.StaticStringMap([]const u8).initComptime(genMap());

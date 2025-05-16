@@ -82,6 +82,7 @@ pub fn main() !void {
 fn index(req: *httpz.Request, res: *httpz.Response) !void {
     const addr = req.conn.address;
     log.info("{} requested index", .{addr});
+    logClient(req);
     res.body = index_html;
 }
 
@@ -97,9 +98,18 @@ fn getArticle(req: *httpz.Request, res: *httpz.Response) !void {
         res.status = 69;
 
     }
+    logClient(req);
 }
 
 fn style(_: *httpz.Request, res: *httpz.Response) !void {
     res.content_type = .CSS;
     res.body = css;
+}
+
+fn logClient(req: *httpz.Request) void {
+
+    if (req.header("x-forwarded-for")) |origin| {
+        log.info("requested from: {s}", .{origin});
+    }
+
 }

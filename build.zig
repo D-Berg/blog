@@ -7,11 +7,18 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const exe = b.addExecutable(.{
-        .name = "blog",
+    const strip = b.option(bool, "strip", "strip binary of debug info") orelse false;
+
+    const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "blog",
+        .root_module = exe_mod
     });
 
     const httpz = b.dependency("httpz", .{
@@ -24,8 +31,8 @@ pub fn build(b: *std.Build) !void {
     try embedDirectory(b, options, "src/public/articles");
 
     // the executable from your call to b.addExecutable(...)
-    exe.root_module.addImport("httpz", httpz.module("httpz"));
-    exe.root_module.addOptions("articles", options);
+    exe_mod.addImport("httpz", httpz.module("httpz"));
+    exe_mod.addOptions("articles", options);
     exe.step.dependOn(&options.step);
 
     b.installArtifact(exe);
@@ -42,9 +49,7 @@ pub fn build(b: *std.Build) !void {
 
 
     const exe_unit_tests = b.addTest(.{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
+        .root_module = exe_mod
     });
 
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);

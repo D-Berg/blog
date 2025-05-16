@@ -15,6 +15,7 @@ User=root
 [Install]
 WantedBy=multi-user.target
 ```
+---
 
 then run 
 
@@ -35,3 +36,29 @@ to check status you can run `systemctl status blog` or `sudo journalctl -u blog.
 - `ufw status`
 - `ufw 443/tcp`
 
+
+
+# TODO 
+
+## Gracefull shutdown
+
+```
+[Unit]
+Description=My Web Server
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/my-web-server
+Restart=on-failure
+# Optional: explicitly define how to stop
+ExecStop=/bin/kill -s SIGTERM $MAINPID
+# Give it time to shut down cleanly
+TimeoutStopSec=10
+KillMode=process
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
+```
+
+and add a signal handler in zig code

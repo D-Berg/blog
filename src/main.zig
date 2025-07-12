@@ -6,21 +6,10 @@ const Allocator = std.mem.Allocator;
 const md4c = @import("md4c");
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
-const NOT_FOUND =
-    \\<!DOCTYPE html>
-    \\<html lang="en">
-    \\    <head>
-    \\        <meta charset="UTF-8">
-    \\        <meta name="viewport" content="width=device-width, initial-scale=1">
-    \\        <title>404!!!!!!!!!!!!!!!!!!!!</title>
-    \\    </head>
-    \\    <body>
-    \\    
-    \\
-    \\        <h1>YOU DID SOMETHING STUPID</h1>
-    \\    </body>
-    \\</html>
-;
+const NOT_FOUND = @embedFile("not_found.html");
+const INDEX_TEMPLATE = @embedFile("index.html");
+const STYLE = @embedFile("style.css");
+const FAVICON = @embedFile("favicon.ico");
 
 pub const std_options: std.Options = .{
     .log_level = switch (builtin.mode) {
@@ -32,9 +21,25 @@ pub const std_options: std.Options = .{
 const ADDRESS = "0.0.0.0";
 const PORT = 6969;
 
-var server_instance: ?*httpz.Server(void) = null;
+var server_instance: ?*httpz.Server(*Cache) = null;
 
-const Article = struct {};
+const Cache = struct {
+    entries: std.StringHashMapUnmanaged([]const u8),
+
+    const empty = Cache{
+        .entries = .empty,
+    };
+
+    fn deinit(self: *Cache, gpa: Allocator) void {
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            gpa.free(entry.value_ptr.*);
+        }
+
+        self.entries.deinit(gpa);
+    }
+};
 
 pub fn main() !void {
     const gpa, const is_debug = gpa: {
@@ -69,17 +74,24 @@ pub fn main() !void {
     }, null);
 
     // TODO: save files in cache
-    var cache: std.StringArrayHashMapUnmanaged(Article) = .empty;
+    var cache: Cache = .empty;
     defer cache.deinit(gpa);
+
+    try addFiles(gpa, &cache);
+
+    var cache_it = cache.entries.iterator();
+    while (cache_it.next()) |entry| {
+        log.debug("cache contain: {s}", .{entry.key_ptr.*});
+    }
 
     // We pass a "void" handler. This is the simplest, but limits what we can do
     // The last parameter is an instance of our handler. Since we have
     // a void handler, we pass a void value: i.e. {}.
-    var server = try httpz.Server(void).init(gpa, .{
+    var server = try httpz.Server(*Cache).init(gpa, .{
         .address = ADDRESS,
         .port = PORT,
         .workers = .{ .count = 8 },
-    }, {});
+    }, &cache);
     defer server.deinit();
 
     var router = try server.router(.{});
@@ -99,71 +111,35 @@ pub fn main() !void {
     try server.listen();
 }
 
-fn index(req: *httpz.Request, res: *httpz.Response) !void {
+fn index(cache: *Cache, req: *httpz.Request, res: *httpz.Response) !void {
+    _ = cache;
     logClient(req);
-
-    var public_dir = try std.fs.cwd().openDir("public", .{});
-    defer public_dir.close();
-
-    const index_html = try public_dir.openFile("index.html", .{ .mode = .read_only });
-    defer index_html.close();
-
-    res.body = try index_html.readToEndAlloc(res.arena, 1024 * 1024);
+    res.body = INDEX_TEMPLATE;
 }
 
-fn style(_: *httpz.Request, res: *httpz.Response) !void {
+fn style(_: *Cache, _: *httpz.Request, res: *httpz.Response) !void {
     // logClient(req);
     res.content_type = .CSS;
-
-    var public_dir = try std.fs.cwd().openDir("public", .{});
-    defer public_dir.close();
-
-    const style_css = try public_dir.openFile("style.css", .{ .mode = .read_only });
-    defer style_css.close();
-
-    res.body = try style_css.readToEndAlloc(res.arena, 1024 * 1024);
+    res.body = STYLE;
 }
 
-fn favicon(_: *httpz.Request, res: *httpz.Response) !void {
+fn favicon(_: *Cache, _: *httpz.Request, res: *httpz.Response) !void {
     // logClient(req);
     res.content_type = .ICO;
-
-    var public_dir = try std.fs.cwd().openDir("public", .{});
-    defer public_dir.close();
-
-    const favicon_ico = try public_dir.openFile("favicon.ico", .{ .mode = .read_only });
-    defer favicon_ico.close();
-
-    res.body = try favicon_ico.readToEndAlloc(res.arena, 1024 * 1024);
+    res.body = FAVICON;
 }
 
-fn getArticle(req: *httpz.Request, res: *httpz.Response) !void {
+fn getArticle(cache: *Cache, req: *httpz.Request, res: *httpz.Response) !void {
     logClient(req);
 
     if (req.param("article")) |name| {
-        const arena = res.arena;
-
-        const path = try std.fmt.allocPrint(arena, "{s}.html", .{name});
-
-        var public_dir = try std.fs.cwd().openDir("public", .{});
-        defer public_dir.close();
-
-        var articles = try public_dir.openDir("articles", .{ .access_sub_paths = true });
-        defer articles.close();
-
-        if (articles.openFile(path, .{ .mode = .read_only })) |file| {
-            defer file.close();
-
-            const content = try file.readToEndAlloc(arena, 1024 * 1024);
-
-            res.body = content;
-
-            log.info("found file: {s}", .{path});
-        } else |err| {
-            log.err("404: {s}, file: {s}", .{ @errorName(err), path });
+        if (cache.entries.get(name)) |content| {
+            res.body = try res.arena.dupe(u8, content);
+        } else {
             res.body = NOT_FOUND;
-            res.status = 404;
         }
+    } else {
+        res.body = NOT_FOUND;
     }
 }
 
@@ -190,5 +166,60 @@ fn shutdown(_: c_int) callconv(.C) void {
         log.info("shuting down...", .{});
         server_instance = null;
         server.stop();
+    }
+}
+
+fn addFiles(
+    gpa: Allocator,
+    cache: *Cache,
+) !void {
+    const path = "public";
+
+    const progress = std.Progress.start(.{ .root_name = path });
+    defer progress.end();
+
+    var public_dir = try std.fs.cwd().openDir(path, .{});
+    defer public_dir.close();
+
+    try iterateDir(gpa, public_dir, cache, progress);
+}
+
+fn iterateDir(
+    gpa: Allocator,
+    dir: std.fs.Dir,
+    cache: *Cache,
+    progress: std.Progress.Node,
+) !void {
+    var dir_it = dir.iterate();
+
+    while (try dir_it.next()) |entry| {
+        switch (entry.kind) {
+            .directory => {
+                const sub_progress = progress.start(entry.name, 0);
+                defer sub_progress.end();
+
+                var sub_dir = try dir.openDir(entry.name, .{});
+                defer sub_dir.close();
+
+                try iterateDir(gpa, sub_dir, cache, sub_progress);
+            },
+            .file => {
+                const sub_progress = progress.start(entry.name, 0);
+                defer sub_progress.end();
+                std.Thread.sleep(std.time.ns_per_s * 2);
+
+                const file = try dir.openFile(entry.name, .{ .mode = .read_only });
+                defer file.close();
+
+                const dot = std.mem.lastIndexOfScalar(u8, entry.name, '.') orelse entry.name.len;
+
+                const key = try gpa.dupe(u8, entry.name[0..dot]);
+                const content = try file.readToEndAlloc(gpa, 1024 * 1024);
+
+                try cache.entries.put(gpa, key, content);
+            },
+
+            else => {},
+        }
     }
 }

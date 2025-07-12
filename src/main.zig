@@ -4,6 +4,7 @@ const log = std.log.scoped(.server);
 const httpz = @import("httpz");
 const Allocator = std.mem.Allocator;
 const md4c = @import("md4c");
+var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 
 const NOT_FOUND =
     \\<!DOCTYPE html>
@@ -33,27 +34,53 @@ const PORT = 6969;
 
 var server_instance: ?*httpz.Server(void) = null;
 
-var cache: std.StringArrayHashMap(Article) = .empty;
-
 const Article = struct {};
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    const allocator = gpa.allocator();
+    const gpa, const is_debug = gpa: {
+        break :gpa switch (builtin.mode) {
+            .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
+            .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
+        };
+    };
+
+    defer log.info("All resources shut down, goodbye", .{});
+
+    defer if (is_debug) {
+        const check = debug_allocator.deinit();
+        if (check == .leak) {
+            log.err("leaked memory", .{});
+        } else {
+            log.info("no leaks", .{});
+        }
+    };
+
+    // call our shutdown function (below) when
+    // SIGINT or SIGTERM are received
+    std.posix.sigaction(std.posix.SIG.INT, &.{
+        .handler = .{ .handler = shutdown },
+        .mask = std.posix.empty_sigset,
+        .flags = 0,
+    }, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &.{
+        .handler = .{ .handler = shutdown },
+        .mask = std.posix.empty_sigset,
+        .flags = 0,
+    }, null);
+
+    // TODO: save files in cache
+    var cache: std.StringArrayHashMapUnmanaged(Article) = .empty;
+    defer cache.deinit(gpa);
 
     // We pass a "void" handler. This is the simplest, but limits what we can do
     // The last parameter is an instance of our handler. Since we have
     // a void handler, we pass a void value: i.e. {}.
-    var server = try httpz.Server(void).init(allocator, .{
+    var server = try httpz.Server(void).init(gpa, .{
         .address = ADDRESS,
         .port = PORT,
         .workers = .{ .count = 8 },
     }, {});
     defer server.deinit();
-
-    // ensures a clean shutdown, finishing off any existing requests
-    // see 09_shutdown.zig for how to to break server.listen with an interrupt
-    defer server.stop();
 
     var router = try server.router(.{});
 
@@ -156,4 +183,12 @@ fn logClient(req: *httpz.Request) void {
     };
 
     log.info("requested from: {s}", .{origin});
+}
+
+fn shutdown(_: c_int) callconv(.C) void {
+    if (server_instance) |server| {
+        log.info("shuting down...", .{});
+        server_instance = null;
+        server.stop();
+    }
 }

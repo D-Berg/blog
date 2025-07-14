@@ -12,6 +12,10 @@
             .url = "git+https://github.com/mity/md4c.git#481fbfbdf72daab2912380d62bb5f2187d438408",
             .hash = "N-V-__8AAD0qEAAjVPG-X4GKEffx1I1iqI-EsJEGN_Fx24-b",
         },
+        .zalloc = .{
+            .url = "git+https://github.com/D-Berg/zalloc.git#ce3538c5650cb2ec67454c7bd475391f52962c79",
+            .hash = "zalloc-0.0.1-1pVeSVYaAABkJ4tV4URPfDnZBMkdM4wZU95nU64trZyv",
+        },
     },
     .paths = .{
         "build.zig",

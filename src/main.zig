@@ -3,8 +3,9 @@ const builtin = @import("builtin");
 const log = std.log.scoped(.server);
 const httpz = @import("httpz");
 const Allocator = std.mem.Allocator;
-const md4c = @import("md4c");
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
+const zalloc = @import("zalloc");
+pub const parse_markdown = @import("parse_markdown.zig");
 
 const NOT_FOUND = @embedFile("not_found.html");
 const INDEX_TEMPLATE = @embedFile("index.html");
@@ -124,9 +125,7 @@ pub fn main() !void {
             .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
         };
     };
-
     defer log.info("All resources shut down, goodbye", .{});
-
     defer if (is_debug) {
         const check = debug_allocator.deinit();
         if (check == .leak) {
@@ -135,6 +134,9 @@ pub fn main() !void {
             log.info("no leaks", .{});
         }
     };
+
+    // set allocator for c libs
+    zalloc.allocator = gpa;
 
     // call our shutdown function (below) when
     // SIGINT or SIGTERM are received
@@ -228,4 +230,8 @@ fn shutdown(_: c_int) callconv(.C) void {
         server_instance = null;
         server.stop();
     }
+}
+
+test "all" {
+    std.testing.refAllDeclsRecursive(@This());
 }

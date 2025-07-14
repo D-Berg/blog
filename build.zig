@@ -3,11 +3,18 @@ const Build = std.Build;
 const Options = Build.Step.Options;
 const log = std.log.scoped(.build);
 
+const zalloc = @import("zalloc");
+
 pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const strip = b.option(bool, "strip", "strip binary of debug info") orelse false;
+
+    const zalloc_dep = b.dependency(
+        "zalloc",
+        .{ .optimize = optimize, .target = target },
+    );
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -36,9 +43,18 @@ pub fn build(b: *std.Build) !void {
     const md4c_mod = b.addModule("md4c", .{
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
-    md4c_mod.addCSourceFile(.{
-        .file = md4c_dep.path("src/md4c.c"),
+    zalloc.infect(md4c_mod);
+    md4c_mod.linkLibrary(zalloc_dep.artifact("zalloc"));
+
+    md4c_mod.addCSourceFiles(.{
+        .root = md4c_dep.path("src"),
+        .files = &.{
+            "md4c.c",
+            "entity.c",
+            "md4c-html.c",
+        },
     });
 
     const md4c_lib = b.addLibrary(.{
@@ -51,6 +67,8 @@ pub fn build(b: *std.Build) !void {
     exe_mod.addImport("httpz", httpz.module("httpz"));
     exe_mod.addImport("md4c", md4c_h.createModule());
     exe_mod.linkLibrary(md4c_lib);
+
+    exe_mod.addImport("zalloc", zalloc_dep.module("zalloc"));
 
     b.installArtifact(exe);
 

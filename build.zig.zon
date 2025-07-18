@@ -13,8 +13,8 @@
             .hash = "N-V-__8AAD0qEAAjVPG-X4GKEffx1I1iqI-EsJEGN_Fx24-b",
         },
         .zalloc = .{
-            .url = "git+https://github.com/D-Berg/zalloc.git#ce3538c5650cb2ec67454c7bd475391f52962c79",
-            .hash = "zalloc-0.0.1-1pVeSVYaAABkJ4tV4URPfDnZBMkdM4wZU95nU64trZyv",
+            .url = "git+https://github.com/D-Berg/zalloc.git#71eba0eb7eeda0cfb443c5876437b407990b6fcb",
+            .hash = "zalloc-0.0.1-1pVeSY4YAAAkR26cy-jjbZcPP5ICnWFqr0VIb2lpoy8a",
         },
     },
     .paths = .{

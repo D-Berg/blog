@@ -7,6 +7,7 @@ const MetaData = @import("MetaData.zig");
 const ArrayList = std.ArrayListUnmanaged;
 const Template = @import("Template.zig");
 const log = std.log.scoped(.Cache);
+const git = @import("git.zig");
 
 const Cache = @This();
 
@@ -74,6 +75,8 @@ pub fn update(self: *Cache, gpa: Allocator, dir: []const u8) !void {
 fn actuallyUpdate(self: *Cache, gpa: Allocator, dir: []const u8) !void {
     self.deinit(gpa);
 
+    git.pull() catch |err| log.err("Failed to pull: {s}", .{@errorName(err)});
+
     self.entries = .empty;
 
     try self.addDirectory(gpa, dir);
@@ -91,9 +94,9 @@ pub fn addDirectory(
 
     const arena = arena_impl.allocator();
 
-    var dir = std.fs.cwd().openDir(path, .{}) catch |err| {
-        log.err("Failed to open dir '{s}': {s}", .{ path, @errorName(err) });
-        return err;
+    var dir = std.fs.cwd().openDir(path, .{}) catch blk: {
+        try git.clone("https://github.com/D-Berg/articles.git");
+        break :blk try std.fs.cwd().openDir(path, .{});
     };
     defer dir.close();
 
@@ -124,6 +127,7 @@ fn iterateDir(
                 // const sub_progress = progress.start(entry.name, 0);
                 // defer sub_progress.end();
 
+                if (entry.name[0] == '.') continue; // skip hidden dir
                 var sub_dir = try dir.openDir(entry.name, .{});
                 defer sub_dir.close();
 
@@ -142,24 +146,33 @@ fn iterateDir(
                 // defer sub_progress.end();
                 // TODO: errdefer cleanup
 
+                if (entry.name[0] == '.') continue; // skip hidden file
                 const file_handle = try dir.openFile(entry.name, .{ .mode = .read_only });
 
                 var key = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, entry.name });
+                errdefer gpa.free(key);
+
                 const content: []const u8 = try file_handle.readToEndAlloc(gpa, 1024 * 1024);
 
                 var cache_file: File = .{
                     .content = content,
                     .handle = file_handle,
                 };
+                errdefer cache_file.deinit(gpa);
 
                 if (std.mem.lastIndexOfScalar(u8, entry.name, '.')) |idx| {
                     const file_extension = entry.name[(idx + 1)..];
 
                     if (std.mem.eql(u8, file_extension, "md")) {
-                        defer gpa.free(content);
+                        const html = parse_markdown.generateHtml(gpa, content, files.ARTICLE_TEMPLATE) catch {
+                            log.warn("tried to add {s} which misses meta data", .{entry.name});
+                            gpa.free(key);
+                            cache_file.deinit(gpa);
+                            continue;
+                        };
 
-                        const html = try parse_markdown.generateHtml(gpa, content, files.ARTICLE_TEMPLATE);
                         cache_file.content = html;
+                        gpa.free(content);
 
                         cache_file.meta_data = try parse_markdown.metadata(gpa, content);
 

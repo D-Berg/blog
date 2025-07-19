@@ -1,0 +1,74 @@
+const std = @import("std");
+const log = std.log.scoped(.git);
+
+pub fn clone(repo: []const u8) !void {
+    var arena_impl: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_impl.deinit();
+
+    const arena = arena_impl.allocator();
+
+    const out_dir = "public";
+    var git = std.process.Child.init(&.{ "git", "clone", repo, out_dir }, arena);
+    git.stdout_behavior = .Pipe;
+    git.stdin_behavior = .Pipe;
+    git.stderr_behavior = .Pipe;
+
+    log.info("cloning {s} into {s}", .{ repo, out_dir });
+    try git.spawn();
+
+    const stderr = git.stderr.?;
+    const err = stderr.readToEndAlloc(arena, 2048) catch "";
+
+    switch (try git.wait()) {
+        .Exited => |exit_code| {
+            if (exit_code != 0) {
+                log.err("git clone exited {d}: {s}", .{ exit_code, err });
+                return error.BadExitCode;
+            }
+        },
+        else => {
+            return error.GitCloneFailed;
+        },
+    }
+}
+
+pub fn pull() !void {
+    var arena_impl: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena_impl.deinit();
+
+    const arena = arena_impl.allocator();
+    var git = std.process.Child.init(&.{ "git", "pull", "origin", "main" }, arena);
+    git.stdout_behavior = .Pipe;
+    git.stdin_behavior = .Pipe;
+    git.stderr_behavior = .Pipe;
+    git.cwd = "public";
+
+    log.info("pulling", .{});
+    try git.spawn();
+
+    const err = blk: {
+        const stderr = git.stderr orelse break :blk "";
+        const err = stderr.readToEndAlloc(arena, 2048) catch break :blk "";
+        break :blk err;
+    };
+
+    switch (try git.wait()) {
+        .Exited => |exit_code| {
+            if (exit_code != 0) {
+                log.err("git pull exited {d}: {s}", .{ exit_code, err });
+                return error.BadExitCode;
+            }
+        },
+        else => {
+            return error.GitCloneFailed;
+        },
+    }
+}
+
+test "git clone" {
+    try clone("https://github.com/D-Berg/zalloc.git");
+}
+
+test "git pull" {
+    try pull();
+}

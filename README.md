@@ -9,6 +9,7 @@ After=network.target
 
 [Service]
 ExecStart=/root/./blog
+WorkingDirectory=/home/orion
 Restart=Always
 User=root
 

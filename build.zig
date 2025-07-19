@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .link_libc = false,
+        .link_libc = true,
     });
 
     const exe = b.addExecutable(.{ .name = "blog", .root_module = exe_mod });

@@ -2,16 +2,16 @@
 
 ## Commands systemctl
 
-```/etc/systemd/system/blog.service
+```~/.config/systemd/user/blog.service
 [Unit]
 Description=Blog
 After=network.target
 
 [Service]
-ExecStart=/root/./blog
+ExecStart=/home/orion./blog
 WorkingDirectory=/home/orion
 Restart=Always
-User=root
+# User=orion
 
 [Install]
 WantedBy=multi-user.target
@@ -21,9 +21,13 @@ WantedBy=multi-user.target
 then run 
 
 ```bash
-systemctl daemon-reload
-systemctl enable blog
-systemctl start blog
+systemctl --user daemon-reload
+systemctl --user enable blog
+systemctl --user start blog
+```
+
+```sh
+sudo loginctl enable-linger orion
 ```
 
 to check status you can run `systemctl status blog` or `sudo journalctl -u blog.service -f`.

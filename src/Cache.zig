@@ -83,6 +83,7 @@ fn actuallyUpdate(self: *Cache, gpa: Allocator, dir: []const u8) !void {
     std.log.info("cache was updated", .{});
 }
 
+const OPEN_DIR_OPTS = std.fs.Dir.OpenDirOptions{ .iterate = true };
 /// Iterates over a physical dir and adds its content to root
 pub fn addDirectory(
     self: *Cache,
@@ -94,9 +95,9 @@ pub fn addDirectory(
 
     const arena = arena_impl.allocator();
 
-    var dir = std.fs.cwd().openDir(path, .{}) catch blk: {
+    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch blk: {
         try git.clone("https://github.com/D-Berg/articles.git");
-        break :blk try std.fs.cwd().openDir(path, .{});
+        break :blk try std.fs.cwd().openDir(path, .{ .iterate = true });
     };
     defer dir.close();
 
@@ -120,7 +121,6 @@ fn iterateDir(
     // progress: std.Progress.Node,
 ) !void {
     var dir_it = dir.iterate();
-
     while (try dir_it.next()) |entry| {
         switch (entry.kind) {
             .directory => {
@@ -128,7 +128,7 @@ fn iterateDir(
                 // defer sub_progress.end();
 
                 if (entry.name[0] == '.') continue; // skip hidden dir
-                var sub_dir = try dir.openDir(entry.name, .{});
+                var sub_dir = try dir.openDir(entry.name, .{ .iterate = true });
                 defer sub_dir.close();
 
                 const sub_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });

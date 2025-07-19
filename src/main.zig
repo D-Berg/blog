@@ -77,13 +77,16 @@ pub fn main() !void {
         log.debug("cache contain: {s}", .{entry.key_ptr.*});
     }
 
+    const worker_count = std.Thread.getCpuCount() catch 2;
+    log.info("starting server with {d} workers", .{worker_count});
+
     // We pass a "void" handler. This is the simplest, but limits what we can do
     // The last parameter is an instance of our handler. Since we have
     // a void handler, we pass a void value: i.e. {}.
     var server = try httpz.Server(Context).init(gpa, .{
         .address = ADDRESS,
         .port = PORT,
-        .workers = .{ .count = 8 },
+        .workers = .{ .count = @intCast(worker_count) },
     }, .{ .gpa = gpa, .cache = &cache });
     defer server.deinit();
 

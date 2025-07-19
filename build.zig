@@ -11,6 +11,40 @@ pub fn build(b: *std.Build) !void {
 
     const strip = b.option(bool, "strip", "strip binary of debug info") orelse false;
 
+    const mod = makeModule(b, target, optimize, strip);
+    const exe = b.addExecutable(.{
+        .name = "blog",
+        .root_module = mod,
+    });
+
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+
+    run_cmd.step.dependOn(b.getInstallStep());
+
+    if (b.args) |args| {
+        run_cmd.addArgs(args);
+    }
+    const run_step = b.step("run", "Run the app");
+    run_step.dependOn(&run_cmd.step);
+
+    const exe_unit_tests = b.addTest(.{ .root_module = mod });
+
+    const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
+
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&run_exe_unit_tests.step);
+
+    try makeDeployment(b);
+}
+
+fn makeModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+) *std.Build.Module {
     const zalloc_dep = b.dependency(
         "zalloc",
         .{ .optimize = optimize, .target = target },
@@ -23,8 +57,6 @@ pub fn build(b: *std.Build) !void {
         .strip = strip,
         .link_libc = true,
     });
-
-    const exe = b.addExecutable(.{ .name = "blog", .root_module = exe_mod });
 
     const httpz = b.dependency("httpz", .{
         .target = target,
@@ -69,23 +101,46 @@ pub fn build(b: *std.Build) !void {
     exe_mod.linkLibrary(md4c_lib);
 
     exe_mod.addImport("zalloc", zalloc_dep.module("zalloc"));
+    return exe_mod;
+}
 
-    b.installArtifact(exe);
+fn makeDeployment(b: *std.Build) !void {
+    const deploy = b.step("deploy", "deploy to server");
+    const mod = makeModule(
+        b,
+        b.resolveTargetQuery(.{
+            .os_tag = .linux,
+            .cpu_arch = .x86_64,
+            .abi = .musl,
+        }),
+        .ReleaseFast,
+        true,
+    );
 
-    const run_cmd = b.addRunArtifact(exe);
+    const exe = b.addExecutable(.{
+        .name = "blog",
+        .root_module = mod,
+    });
 
-    run_cmd.step.dependOn(b.getInstallStep());
+    const install_exe = b.addInstallArtifact(exe, .{ .dest_dir = .{
+        .override = .{ .custom = "deployed" },
+    } });
 
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
-    const run_step = b.step("run", "Run the app");
-    run_step.dependOn(&run_cmd.step);
+    const rsync = b.addSystemCommand(&.{"rsync"});
+    rsync.addArgs(&.{
+        "-zvhP",
+        "-e",
+        "'ssh'",
+    });
+    rsync.addArtifactArg(exe);
+    rsync.addArg("orion@138.199.144.11:~/");
 
-    const exe_unit_tests = b.addTest(.{ .root_module = exe_mod });
+    const restart_blog = b.addSystemCommand(&.{
+        "ssh", "orion@138.199.144.11",
+        "-t",  "systemctl --user restart blog",
+    });
 
-    const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
-
-    const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&run_exe_unit_tests.step);
+    restart_blog.step.dependOn(&rsync.step);
+    deploy.dependOn(&install_exe.step);
+    deploy.dependOn(&restart_blog.step);
 }

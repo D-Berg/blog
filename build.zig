@@ -36,6 +36,11 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_exe_unit_tests.step);
 
+    const install_tests_exe = b.addInstallArtifact(exe_unit_tests, .{});
+    const install_tests = b.step("install-test", "install the test runner");
+
+    install_tests.dependOn(&install_tests_exe.step);
+
     try makeDeployment(b);
 }
 

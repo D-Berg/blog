@@ -60,15 +60,17 @@ pub fn pull() !void {
             }
         },
         else => {
-            return error.GitCloneFailed;
+            return error.GitPullFailed;
         },
     }
 }
 
-test "git clone" {
+test "git" {
+    const gpa = std.testing.allocator;
+    _ = try std.process.Child.run(.{
+        .allocator = gpa,
+        .argv = &.{ "rm", "-rf", "public" },
+    });
     try clone("https://github.com/D-Berg/zalloc.git");
-}
-
-test "git pull" {
     try pull();
 }

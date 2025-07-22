@@ -110,6 +110,8 @@ fn makeModule(
 }
 
 fn makeDeployment(b: *std.Build) !void {
+    // TODO: name executable to blog-<git-hash>
+    // ans soft link it before restarting systemd
     const deploy = b.step("deploy", "deploy to server");
     const mod = makeModule(
         b,

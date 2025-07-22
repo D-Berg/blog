@@ -1,13 +1,15 @@
 const std = @import("std");
-const builtin = @import("builtin");
-const log = std.log.scoped(.server);
-const httpz = @import("httpz");
 const Allocator = std.mem.Allocator;
-var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
+const builtin = @import("builtin");
+
+const httpz = @import("httpz");
 const zalloc = @import("zalloc");
+
 const Cache = @import("Cache.zig");
 const files = @import("files.zig");
 
+const log = std.log.scoped(.server);
+var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 const PUBLIC_DIR = "public";
 
 pub const std_options: std.Options = .{

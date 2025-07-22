@@ -50,10 +50,10 @@ fn makeModule(
     optimize: std.builtin.OptimizeMode,
     strip: bool,
 ) *std.Build.Module {
-    const zalloc_dep = b.dependency(
-        "zalloc",
-        .{ .optimize = optimize, .target = target },
-    );
+    const zalloc_dep = b.dependency("zalloc", .{
+        .optimize = optimize,
+        .target = target,
+    });
 
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -83,7 +83,6 @@ fn makeModule(
         .link_libc = true,
     });
     zalloc.infect(md4c_mod);
-    md4c_mod.linkLibrary(zalloc_dep.artifact("zalloc"));
 
     md4c_mod.addCSourceFiles(.{
         .root = md4c_dep.path("src"),
@@ -101,6 +100,7 @@ fn makeModule(
     });
 
     // the executable from your call to b.addExecutable(...)
+    exe_mod.linkLibrary(zalloc_dep.artifact("zalloc"));
     exe_mod.addImport("httpz", httpz.module("httpz"));
     exe_mod.addImport("md4c", md4c_h.createModule());
     exe_mod.linkLibrary(md4c_lib);

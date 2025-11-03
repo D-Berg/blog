@@ -1,7 +1,8 @@
 const std = @import("std");
+const Io = std.Io;
 const log = std.log.scoped(.git);
 
-pub fn clone(repo: []const u8) !void {
+pub fn clone(io: Io, repo: []const u8) !void {
     var arena_impl: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_impl.deinit();
 
@@ -17,7 +18,9 @@ pub fn clone(repo: []const u8) !void {
     try git.spawn();
 
     const stderr = git.stderr.?;
-    const err = stderr.readToEndAlloc(arena, 2048) catch "";
+    var read_buf: [4096]u8 = undefined;
+    var reader = stderr.reader(io, &read_buf);
+    const err = reader.interface.readAlloc(arena, 2048) catch "";
 
     switch (try git.wait()) {
         .Exited => |exit_code| {
@@ -32,7 +35,7 @@ pub fn clone(repo: []const u8) !void {
     }
 }
 
-pub fn pull() !void {
+pub fn pull(io: Io) !void {
     var arena_impl: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_impl.deinit();
 
@@ -48,7 +51,9 @@ pub fn pull() !void {
 
     const err = blk: {
         const stderr = git.stderr orelse break :blk "";
-        const err = stderr.readToEndAlloc(arena, 2048) catch break :blk "";
+        var read_buf: [4096]u8 = undefined;
+        var reader = stderr.reader(io, &read_buf);
+        const err = reader.interface.readAlloc(arena, 2048) catch break :blk "";
         break :blk err;
     };
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const parse_markdown = @import("parse_markdown.zig");
 const files = @import("files.zig");
 const builtin = @import("builtin");
@@ -49,7 +50,7 @@ pub fn get(self: *Cache, path: []const u8) ?File {
     return self.entries.get(path);
 }
 
-pub fn update(self: *Cache, gpa: Allocator, dir: []const u8) !void {
+pub fn update(self: *Cache, io: Io, gpa: Allocator, dir: []const u8) !void {
     self.mutex.lock();
     defer self.mutex.unlock();
 
@@ -62,24 +63,24 @@ pub fn update(self: *Cache, gpa: Allocator, dir: []const u8) !void {
 
         if (elapsed > treshold) {
             self.last_updated = now;
-            try self.actuallyUpdate(gpa, dir);
+            try self.actuallyUpdate(io, gpa, dir);
         } else {
             std.log.debug("cache wasnt updated", .{});
         }
     } else {
-        try self.actuallyUpdate(gpa, dir);
+        try self.actuallyUpdate(io, gpa, dir);
         self.last_updated = try std.time.Instant.now();
     }
 }
 
-fn actuallyUpdate(self: *Cache, gpa: Allocator, dir: []const u8) !void {
+fn actuallyUpdate(self: *Cache, io: Io, gpa: Allocator, dir: []const u8) !void {
     self.deinit(gpa);
 
-    git.pull() catch |err| log.err("Failed to pull: {s}", .{@errorName(err)});
+    git.pull(io) catch |err| log.err("Failed to pull: {s}", .{@errorName(err)});
 
     self.entries = .empty;
 
-    try self.addDirectory(gpa, dir);
+    try self.addDirectory(io, gpa, dir);
     std.log.info("cache was updated", .{});
 }
 
@@ -87,6 +88,7 @@ const OPEN_DIR_OPTS = std.fs.Dir.OpenDirOptions{ .iterate = true };
 /// Iterates over a physical dir and adds its content to root
 pub fn addDirectory(
     self: *Cache,
+    io: Io,
     gpa: Allocator,
     path: []const u8,
 ) !void {
@@ -96,63 +98,55 @@ pub fn addDirectory(
     const arena = arena_impl.allocator();
 
     var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch blk: {
-        try git.clone("https://github.com/D-Berg/articles.git");
+        try git.clone(io, "https://github.com/D-Berg/articles.git");
         break :blk try std.fs.cwd().openDir(path, .{ .iterate = true });
     };
     defer dir.close();
 
-    try self.iterateDir(
-        gpa,
-        arena,
-        dir,
-        "",
-        // progress,
-    );
+    try self.iterateDir(io, gpa, arena, dir, "");
 
     try self.makeIndex(gpa, arena);
 }
 
 fn iterateDir(
     self: *Cache,
+    io: Io,
     gpa: Allocator,
     arena: Allocator,
     dir: std.fs.Dir,
     dir_path: []const u8,
-    // progress: std.Progress.Node,
 ) !void {
     var dir_it = dir.iterate();
     while (try dir_it.next()) |entry| {
         switch (entry.kind) {
             .directory => {
-                // const sub_progress = progress.start(entry.name, 0);
-                // defer sub_progress.end();
-
                 if (entry.name[0] == '.') continue; // skip hidden dir
                 var sub_dir = try dir.openDir(entry.name, .{ .iterate = true });
                 defer sub_dir.close();
 
                 const sub_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
 
-                try self.iterateDir(
-                    gpa,
-                    arena,
-                    sub_dir,
-                    sub_path,
-                    // sub_progress,
-                );
+                try self.iterateDir(io, gpa, arena, sub_dir, sub_path);
             },
             .file => {
-                // const sub_progress = progress.start(entry.name, 0);
-                // defer sub_progress.end();
                 // TODO: errdefer cleanup
 
                 if (entry.name[0] == '.') continue; // skip hidden file
+
+                try self.entries.ensureUnusedCapacity(gpa, 1);
                 const file_handle = try dir.openFile(entry.name, .{ .mode = .read_only });
 
                 var key = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, entry.name });
                 errdefer gpa.free(key);
 
-                const content: []const u8 = try file_handle.readToEndAlloc(gpa, 1024 * 1024);
+                var read_buf: [4096]u8 = undefined;
+                var file_reader = file_handle.reader(io, &read_buf);
+                const content: []const u8 = readAll: {
+                    var alloc_writer = Io.Writer.Allocating.init(gpa);
+                    defer alloc_writer.deinit();
+                    _ = try file_reader.interface.streamRemaining(&alloc_writer.writer);
+                    break :readAll try alloc_writer.toOwnedSlice();
+                };
 
                 var cache_file: File = .{
                     .content = content,
@@ -182,7 +176,7 @@ fn iterateDir(
                     }
                 }
 
-                try self.entries.put(gpa, key, cache_file);
+                self.entries.putAssumeCapacity(key, cache_file);
             },
 
             else => {},

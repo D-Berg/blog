@@ -14,12 +14,8 @@ const Articles = struct {
 
     pub fn format(
         self: @This(),
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
+        writer: *std.Io.Writer,
     ) !void {
-        _ = options;
-        _ = fmt;
         for (self.entries) |entry| {
             try writer.print("{s}\n", .{entry});
         }
@@ -33,7 +29,11 @@ pub fn generateHtml(gpa: Allocator, markdown: []const u8, template_str: []const 
 
     const arena = arena_alloc.allocator();
 
-    var content: ArrayList(u8) = .empty;
+    // var content: ArrayList(u8) = .empty;
+    var content_writer = std.Io.Writer.Allocating.init(gpa);
+    defer content_writer.deinit();
+
+    const cw = &content_writer.writer;
 
     const meta_data = try metadata(arena, markdown) orelse
         return error.NoMetaData;
@@ -44,7 +44,7 @@ pub fn generateHtml(gpa: Allocator, markdown: []const u8, template_str: []const 
         pure_markdown.ptr,
         @intCast(pure_markdown.len),
         processHtml,
-        @ptrCast(@constCast(&content.writer(arena).any())),
+        @ptrCast(cw),
         md4c.MD_FLAG_COLLAPSEWHITESPACE,
         0,
     );
@@ -53,7 +53,7 @@ pub fn generateHtml(gpa: Allocator, markdown: []const u8, template_str: []const 
     var template = Template.init(template_str);
 
     return try template.insert(gpa, .{
-        .content = content.items,
+        .content = content_writer.written(),
         .title = meta_data.title,
         .date = meta_data.date,
     });
@@ -84,7 +84,7 @@ pub fn metadata(gpa: Allocator, markdown: []const u8) !?MetaData {
 
     if (getZON(markdown)) |zon_str| {
         const zon_str_Z = try arena.dupeZ(u8, zon_str);
-        const meta_data = try std.zon.parse.fromSlice(MetaData, gpa, zon_str_Z, null, .{});
+        const meta_data = try std.zon.parse.fromSliceAlloc(MetaData, gpa, zon_str_Z, null, .{});
         return meta_data;
     }
 
@@ -100,10 +100,8 @@ pub fn generateIndex(gpa: Allocator, index_template: []const u8, articles_html: 
 }
 
 fn processHtml(ptr: [*c]const md4c.MD_CHAR, len: md4c.MD_SIZE, user_data: ?*anyopaque) callconv(.c) void {
-    const writer: std.io.AnyWriter = blk: {
-        const writer_ptr: *std.io.AnyWriter = @ptrCast(@alignCast(user_data));
-        break :blk writer_ptr.*;
-    };
+    const writer: *std.Io.Writer = @ptrCast(@alignCast(user_data.?));
+
     var text: []const u8 = undefined;
     text.ptr = ptr;
     text.len = len;
@@ -111,7 +109,7 @@ fn processHtml(ptr: [*c]const md4c.MD_CHAR, len: md4c.MD_SIZE, user_data: ?*anyo
     handleHTML(text, writer) catch {};
 }
 
-fn handleHTML(html: []const u8, writer: std.io.AnyWriter) !void {
+fn handleHTML(html: []const u8, writer: *std.Io.Writer) !void {
     try writer.writeAll(html);
 }
 

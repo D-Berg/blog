@@ -20,9 +20,15 @@ pub fn insert(self: *Template, gpa: Allocator, replacements: anytype) ![]const u
 
     inline for (@typeInfo(@TypeOf(replacements)).@"struct".fields) |field| {
         const replacement = @field(replacements, field.name);
+        const Replacement = @TypeOf(replacement);
+        // @compileLog(@TypeOf(replacement));
 
         if (split_template.getPtr(field.name)) |place_holder| {
-            place_holder.* = try std.fmt.allocPrint(arena, "{s}", .{replacement});
+            if (Replacement == []u8 or Replacement == []const u8) {
+                place_holder.* = try std.fmt.allocPrint(arena, "{s}", .{replacement});
+            } else {
+                place_holder.* = try std.fmt.allocPrint(arena, "{f}", .{replacement});
+            }
         }
     }
 

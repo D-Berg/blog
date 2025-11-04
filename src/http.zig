@@ -1,5 +1,6 @@
 const std = @import("std");
-pub const Server = @import("Server.zig");
+pub const Server = @import("server.zig").Server;
+pub const Router = @import("Router.zig").Router;
 
 pub const Method = enum {
     GET,

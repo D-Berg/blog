@@ -23,9 +23,6 @@ pub const std_options: std.Options = .{
 const ADDRESS = "0.0.0.0";
 const PORT = 6969;
 
-var server: http.Server = .init;
-var cache: Cache = .empty;
-
 const Context = struct {
     gpa: Allocator,
     cache: *Cache,
@@ -47,6 +44,11 @@ pub fn main() !void {
             log.info("no leaks", .{});
         }
     };
+
+    var cache: Cache = .empty;
+    defer cache.deinit(gpa);
+
+    var server: http.Server(Context) = .init(Context{ .cache = &cache, .gpa = gpa });
     defer server.deinit(gpa);
 
     var threaded_io: Io.Threaded = .init(gpa);
@@ -69,8 +71,6 @@ pub fn main() !void {
     //     .mask = std.posix.empty_sigset,
     //     .flags = 0,
     // }, null);
-
-    defer cache.deinit(gpa);
 
     {
         var timer = try std.time.Timer.start();
@@ -98,7 +98,10 @@ pub fn main() !void {
     try server.listen(io, gpa, ADDRESS, PORT);
 }
 
-fn index(io: Io, gpa: Allocator, arena: Allocator, req: *http.Request, res: *http.Response) !void {
+fn index(io: Io, arena: Allocator, req: *http.Request, res: *http.Response, ctx: *Context) !void {
+    const cache = ctx.cache;
+    const gpa = ctx.gpa;
+
     try cache.update(io, gpa, PUBLIC_DIR);
 
     logClient(req);

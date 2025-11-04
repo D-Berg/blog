@@ -1,4 +1,5 @@
 const std = @import("std");
+const util = @import("util.zig");
 const Io = std.Io;
 const log = std.log.scoped(.git);
 
@@ -20,7 +21,8 @@ pub fn clone(io: Io, repo: []const u8) !void {
     const stderr = git.stderr.?;
     var read_buf: [4096]u8 = undefined;
     var reader = stderr.reader(io, &read_buf);
-    const err = reader.interface.readAlloc(arena, 2048) catch "";
+
+    const err = util.readAllocRemaining(&reader.interface, arena) catch "";
 
     switch (try git.wait()) {
         .Exited => |exit_code| {
@@ -53,7 +55,7 @@ pub fn pull(io: Io) !void {
         const stderr = git.stderr orelse break :blk "";
         var read_buf: [4096]u8 = undefined;
         var reader = stderr.reader(io, &read_buf);
-        const err = reader.interface.readAlloc(arena, 2048) catch break :blk "";
+        const err = util.readAllocRemaining(&reader.interface, arena) catch "";
         break :blk err;
     };
 

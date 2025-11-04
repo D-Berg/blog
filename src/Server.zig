@@ -77,15 +77,19 @@ fn actualHandle(self: *Server, io: Io, gpa: Allocator, stream: net.Stream) !void
     var writer = stream.writer(io, write_buf);
     const out = &writer.interface;
 
-    var alloc_w = try Io.Writer.Allocating.initCapacity(arena, 8096);
-    const aw = &alloc_w.writer;
+    const input = try arena.alloc(u8, 8096);
+    var data = [_][]u8{input};
 
-    const n = try in.stream(aw, .limited(8096));
-    _ = n;
+    const read = in.readVec(&data) catch |err| {
+        switch (err) {
+            error.EndOfStream => return,
+            else => return err,
+        }
+    };
 
-    const idx = std.mem.indexOf(u8, aw.buffered(), "\r\n\r\n") orelse return {};
+    const idx = std.mem.indexOf(u8, input[0..read], "\r\n\r\n") orelse return {};
 
-    const headers = aw.buffered()[0..idx];
+    const headers = input[0..idx];
 
     var header_it = std.mem.splitSequence(u8, headers, "\r\n");
 

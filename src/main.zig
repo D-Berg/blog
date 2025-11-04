@@ -114,6 +114,7 @@ fn index(io: Io, arena: Allocator, req: *http.Request, res: *http.Response, ctx:
         res.content = files.STYLE;
         res.content_type = .@"text/css";
     } else if (std.mem.eql(u8, path, "/favicon.ico")) {
+        std.debug.print("favicon requested\n", .{});
         res.content = files.FAVICON;
         res.content_type = .@"image/x-icon";
     } else if (cache.get(path)) |file| {

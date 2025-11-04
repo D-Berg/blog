@@ -12,6 +12,7 @@ pub const Request = struct {
     url: Url,
     method: Method,
     headers: std.StringArrayHashMapUnmanaged([]const u8),
+    params: std.StringArrayHashMapUnmanaged([]const u8),
 };
 
 const ContentType = enum {

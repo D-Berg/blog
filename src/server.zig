@@ -22,15 +22,16 @@ pub fn Server(comptime Context: type) type {
 
         pub fn init(ctx: Context) Self {
             return .{
-                .router = .{
-                    .routes = .empty,
-                },
+                .router = .empty,
                 .ctx = ctx,
             };
         }
 
         pub fn deinit(self: *Self, gpa: Allocator) void {
-            self.router.routes.deinit(gpa);
+            _ = self;
+            _ = gpa;
+            // TODO: deinit router
+            // self.router.routes.deinit(gpa);
         }
 
         // blocks
@@ -145,16 +146,18 @@ pub fn Server(comptime Context: type) type {
             else
                 defaultRouteWithoutCtx;
 
-            const route_handler = self.router.routes.get(.{
-                .path = url.path,
-                .method = method,
-            }) orelse defaultRoute;
-
             var req: Request = .{
                 .url = url,
                 .method = method,
                 .headers = header_map,
+                .params = .empty,
             };
+
+            const route_handler = if (try self.router.findHandler(arena, url.path, method, &req.params)) |handler|
+                handler
+            else
+                defaultRoute;
+
             var res: Response = .{};
 
             if (comptime has_ctx) {

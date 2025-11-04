@@ -77,7 +77,6 @@ pub fn Router(comptime Context: type) type {
             var it = std.mem.splitSequence(u8, path, "/");
 
             while (it.next()) |part| {
-                std.debug.print("part = '{s}'\n", .{part});
                 if (part.len == 0) continue;
 
                 const name, const kind: Node.Kind = blk: {
@@ -87,8 +86,6 @@ pub fn Router(comptime Context: type) type {
                         else => .{ part, .static },
                     };
                 };
-
-                std.debug.print("kind = {t}\n", .{kind});
 
                 var child: ?NodeId = null;
                 for (self.nodes.get(node).?.children.items) |child_idx| {
@@ -101,7 +98,6 @@ pub fn Router(comptime Context: type) type {
                 }
 
                 if (child == null) {
-                    std.debug.print("couldnt find any child\n", .{});
                     self.node_idx = self.node_idx.increase();
                     try self.nodes.getPtr(node).?.children.ensureUnusedCapacity(gpa, 1);
                     try self.nodes.ensureUnusedCapacity(gpa, 1);
@@ -131,16 +127,10 @@ pub fn Router(comptime Context: type) type {
             var node: NodeId = .root;
             var parts = std.mem.splitSequence(u8, path, "/");
 
-            std.debug.print("trying to find route for '{s}'\n", .{path});
-
             outer: while (parts.next()) |segment| {
-                std.debug.print("segment = '{s}'\n", .{segment});
-
                 var matched = false;
                 for (self.nodes.get(node).?.children.items) |child_idx| {
                     const child = self.nodes.get(child_idx).?;
-                    std.debug.print("node_idx = {d}\n", .{@intFromEnum(child_idx)});
-                    std.debug.print("child.kind = {t}\n", .{child.kind});
                     switch (child.kind) {
                         .static => if (std.mem.eql(u8, child.segment, segment)) {
                             node = child_idx;
@@ -168,14 +158,11 @@ pub fn Router(comptime Context: type) type {
                     }
                 }
                 if (!matched) {
-                    std.debug.print("couldnt find a match\n", .{});
                     return null;
                 }
             }
 
-            std.debug.print("found match!!!\n", .{});
             if (self.nodes.get(node).?.handlers.get(method)) |route| {
-                std.debug.print("found route for method {t}\n", .{method});
                 return route;
             }
 

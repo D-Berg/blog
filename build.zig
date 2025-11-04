@@ -63,12 +63,6 @@ fn makeModule(
         .link_libc = true,
     });
 
-    const atom_dep = b.dependency("atom", .{
-        .optimize = optimize,
-        .target = target,
-        .strip = strip,
-    });
-
     const md4c_dep = b.dependency("md4c", .{});
 
     const md4c_h = b.addTranslateC(.{
@@ -102,7 +96,6 @@ fn makeModule(
 
     // the executable from your call to b.addExecutable(...)
     exe_mod.linkLibrary(zalloc_dep.artifact("zalloc"));
-    exe_mod.addImport("atom", atom_dep.module("atom"));
     exe_mod.addImport("md4c", md4c_h.createModule());
     exe_mod.linkLibrary(md4c_lib);
 

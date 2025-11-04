@@ -3,11 +3,11 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const builtin = @import("builtin");
 
-const atom = @import("atom");
 const zalloc = @import("zalloc");
 
 const Cache = @import("Cache.zig");
 const files = @import("files.zig");
+const http = @import("http.zig");
 
 const log = std.log.scoped(.server);
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
@@ -23,7 +23,7 @@ pub const std_options: std.Options = .{
 const ADDRESS = "0.0.0.0";
 const PORT = 6969;
 
-var server: atom.HTTPServer = .init;
+var server: http.Server = .init;
 var cache: Cache = .empty;
 
 const Context = struct {
@@ -98,7 +98,7 @@ pub fn main() !void {
     try server.listen(io, gpa, ADDRESS, PORT);
 }
 
-fn index(io: Io, gpa: Allocator, arena: Allocator, req: *atom.Request, res: *atom.Response) !void {
+fn index(io: Io, gpa: Allocator, arena: Allocator, req: *http.Request, res: *http.Response) !void {
     try cache.update(io, gpa, PUBLIC_DIR);
 
     logClient(req);
@@ -122,7 +122,7 @@ fn index(io: Io, gpa: Allocator, arena: Allocator, req: *atom.Request, res: *ato
 }
 
 /// Logs the client ip and port forwarded by caddy
-fn logClient(req: *atom.Request) void {
+fn logClient(req: *http.Request) void {
     if (req.headers.get("x-forwarded-for")) |caddy_origin| {
         log.info("requested from: {s}", .{caddy_origin});
     }

@@ -4,14 +4,6 @@
     .fingerprint = 0xc015514302e65a8c,
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
-        // .httpz = .{
-        //     .url = "git+https://github.com/karlseguin/http.zig?ref=master#163fd691f46e222d3aa9d15831f7128ce55a58bc",
-        //     .hash = "httpz-0.0.0-PNVzrA63BgDRcEWrLJ0p9VGOK5ib-neHf2RN0SoueEMR",
-        // },
-        .atom = .{
-            .path = "../async_http",
-        },
-
         .md4c = .{
             .url = "git+https://github.com/mity/md4c.git#481fbfbdf72daab2912380d62bb5f2187d438408",
             .hash = "N-V-__8AAD0qEAAjVPG-X4GKEffx1I1iqI-EsJEGN_Fx24-b",

@@ -126,7 +126,10 @@ fn iterateDir(
 
                 const sub_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
 
-                try self.iterateDir(io, gpa, arena, sub_dir, sub_path);
+                var future = io.async(iterateDir, .{ self, io, gpa, arena, sub_dir, sub_path });
+                defer future.cancel(io) catch {};
+
+                try future.await(io);
             },
             .file => {
                 // TODO: errdefer cleanup

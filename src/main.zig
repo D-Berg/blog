@@ -102,9 +102,15 @@ fn index(io: Io, arena: Allocator, req: *http.Request, res: *http.Response, ctx:
     const cache = ctx.cache;
     const gpa = ctx.gpa;
 
-    try cache.update(io, gpa, PUBLIC_DIR);
+    var update_future = io.async(Cache.update, .{ cache, io, gpa, PUBLIC_DIR });
+    defer update_future.cancel(io) catch {};
 
-    logClient(req);
+    var log_client_future = io.async(logClient, .{req});
+    defer log_client_future.cancel(io);
+
+    try update_future.await(io);
+    log_client_future.await(io);
+
     log.debug("url = {s}", .{req.url.path});
     const path = req.url.path;
 

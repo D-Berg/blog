@@ -59,7 +59,7 @@ pub fn update(self: *Cache, io: Io, gpa: Allocator, dir: []const u8) !void {
 
         const elapsed = now.since(last_updated);
 
-        const treshold = if (builtin.is_test) 0 else std.time.ns_per_hour;
+        const treshold = if (builtin.is_test) 0 else std.time.ns_per_hour * 60;
 
         if (elapsed > treshold) {
             self.last_updated = now;

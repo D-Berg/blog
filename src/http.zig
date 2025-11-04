@@ -69,7 +69,10 @@ pub const Url = struct {
         self: @This(),
         writer: *std.Io.Writer,
     ) std.Io.Writer.Error!void {
-        try writer.print("{s}?{s}", .{ self.path, self.query });
+        try writer.print("{s}", .{self.path});
+        if (self.query.len > 0) {
+            try writer.print("?{s}", .{self.query});
+        }
     }
 };
 

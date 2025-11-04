@@ -21,10 +21,10 @@ pub fn insert(self: *Template, gpa: Allocator, replacements: anytype) ![]const u
     inline for (@typeInfo(@TypeOf(replacements)).@"struct".fields) |field| {
         const replacement = @field(replacements, field.name);
         const Replacement = @TypeOf(replacement);
-        // @compileLog(@TypeOf(replacement));
 
         if (split_template.getPtr(field.name)) |place_holder| {
-            if (Replacement == []u8 or Replacement == []const u8) {
+            const is_string = comptime isString(Replacement);
+            if (is_string) {
                 place_holder.* = try std.fmt.allocPrint(arena, "{s}", .{replacement});
             } else {
                 place_holder.* = try std.fmt.allocPrint(arena, "{f}", .{replacement});
@@ -33,6 +33,37 @@ pub fn insert(self: *Template, gpa: Allocator, replacements: anytype) ![]const u
     }
 
     return try join(gpa, &split_template);
+}
+
+/// https://github.com/ziglang/zig/commit/d5e21a4f1a2920ef7bbe3c54feab1a3b5119bf77#diff-adfee52549c345d50c3acbd67802c959e2ba7d46f7c747844035b898c8510888L405
+fn isString(comptime T: type) bool {
+    const info = @typeInfo(T);
+    if (info != .pointer) return false;
+
+    const ptr = info.pointer;
+
+    if (ptr.is_volatile or ptr.is_allowzero) return false;
+
+    // []u8 or []const u8
+    if (ptr.size == .slice) {
+        return ptr.child == u8;
+    }
+
+    // *[N:0]
+    if (ptr.size == .one) {
+        const child_info = @typeInfo(ptr.child);
+        if (child_info == .array) {
+            return child_info.array.child == u8;
+        }
+    }
+
+    return false;
+}
+
+test isString {
+    try std.testing.expect(isString([]u8));
+    try std.testing.expect(isString([]const u8));
+    try std.testing.expect(isString(*const [5:0]u8));
 }
 
 fn split(self: *Template, arena: Allocator) !std.StringArrayHashMapUnmanaged([]const u8) {

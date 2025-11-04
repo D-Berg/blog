@@ -9,13 +9,13 @@ const log = std.log.scoped(.parse_markdown);
 const Allocator = std.mem.Allocator;
 const ArrayList = std.ArrayListUnmanaged;
 
-const Articles = struct {
+pub const Articles = struct {
     entries: []const []const u8,
 
     pub fn format(
         self: @This(),
         writer: *std.Io.Writer,
-    ) !void {
+    ) std.Io.Writer.Error!void {
         for (self.entries) |entry| {
             try writer.print("{s}\n", .{entry});
         }

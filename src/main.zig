@@ -96,6 +96,8 @@ pub fn main() !void {
 
     // Starts the server, this is blocking.
     try server.listen(io, gpa, ADDRESS, PORT);
+
+    std.debug.print("main closed\n", .{});
 }
 
 fn index(io: Io, arena: Allocator, req: *http.Request, res: *http.Response, ctx: *Context) !void {

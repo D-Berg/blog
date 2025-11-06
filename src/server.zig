@@ -36,59 +36,88 @@ pub fn Server(comptime Context: type) type {
 
         // blocks
         pub fn listen(self: *Self, io: Io, gpa: Allocator, addr: []const u8, port: u16) !void {
+            defer std.debug.print("listen completed\n", .{});
             const address = try net.IpAddress.parseIp4(addr, port);
 
             var thread_pool: std.Thread.Pool = undefined;
             try thread_pool.init(.{
                 .allocator = gpa,
-                .n_jobs = 8,
+                .n_jobs = 1024,
             });
-            defer thread_pool.deinit();
+
+            const buffer = try gpa.alloc(net.Stream, 160000);
+            var queue: Io.Queue(net.Stream) = .init(buffer);
 
             var tcp_server = try address.listen(io, .{
                 .mode = .stream,
                 .protocol = .tcp,
-                .kernel_backlog = 256,
+                .kernel_backlog = 1024,
+                .reuse_address = false,
             });
             defer tcp_server.deinit(io);
 
+            for (0..128) |_| {
+                try thread_pool.spawn(accept, .{ self, io, gpa, &queue });
+            }
+
+            var timer = try std.time.Timer.start();
             while (true) {
-                const stream = try tcp_server.accept(io);
-                try thread_pool.spawn(handleConnection, .{ self, io, gpa, stream });
+                const conn = try tcp_server.accept(io);
+                try queue.putOne(io, conn);
+                const elapsed = timer.lap();
+                std.debug.print("accepting took {D}\n", .{elapsed});
             }
         }
 
-        fn handleConnection(self: *Self, io: Io, gpa: Allocator, stream: net.Stream) void {
-            defer {
-                stream.close(io);
-                log.info("connection {f} closed", .{stream.socket.address});
-            }
-
-            setupHandling(self, io, gpa, stream) catch {
-                if (@errorReturnTrace()) |trace| {
-                    std.debug.dumpStackTrace(trace);
-                }
-            };
-        }
-
-        fn setupHandling(self: *Self, io: Io, gpa: Allocator, stream: net.Stream) !void {
+        fn accept(self: *Self, io: Io, gpa: Allocator, queue: *Io.Queue(net.Stream)) void {
             var arena_impl: std.heap.ArenaAllocator = .init(gpa);
             defer arena_impl.deinit();
 
             const arena = arena_impl.allocator();
 
-            const read_buf: []u8 = try arena.alloc(u8, 8096);
-            var reader = stream.reader(io, read_buf);
-            const in = &reader.interface;
+            const read_buf: []u8 = gpa.alloc(u8, 8192) catch |err| {
+                log.err("couldnt allocate read buf: {t}", .{err});
+                return;
+            };
+            defer gpa.free(read_buf);
 
-            const write_buf: []u8 = try arena.alloc(u8, 4096);
-            var writer = stream.writer(io, write_buf);
-            const out = &writer.interface;
+            const write_buf: []u8 = gpa.alloc(u8, 8192) catch |err| {
+                log.err("couldnt allocate write buf: {t}", .{err});
+                return;
+            };
+            defer gpa.free(write_buf);
 
-            try actualHandle(self, io, arena, in, out);
+            while (true) {
+                @memset(write_buf, 0); // undefined;
+                @memset(read_buf, 0); // undefined;
+
+                const stream = queue.getOne(io) catch |err| {
+                    log.err("Failed to get stream: {t}", .{err});
+                    continue;
+                };
+                defer stream.close(io);
+
+                var reader = stream.reader(io, read_buf);
+                const in = &reader.interface;
+
+                var writer = stream.writer(io, write_buf);
+                const out = &writer.interface;
+
+                handleConnection(self, io, arena, in, out) catch {
+                    if (@errorReturnTrace()) |trace| {
+                        std.debug.dumpStackTrace(trace);
+                    }
+                };
+
+                if (!arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 })) {
+                    log.warn("arena failed to reset", .{});
+                }
+            }
         }
 
-        fn actualHandle(self: *Self, io: Io, arena: Allocator, in: *Io.Reader, out: *Io.Writer) !void {
+        fn handleConnection(self: *Self, io: Io, arena: Allocator, in: *Io.Reader, out: *Io.Writer) !void {
+            var timer = try std.time.Timer.start();
+
             const input = try arena.alloc(u8, 8096);
             var data = [_][]u8{input};
 
@@ -152,22 +181,34 @@ pub fn Server(comptime Context: type) type {
                 .headers = header_map,
                 .params = .empty,
             };
+            var elapsed = timer.lap();
+            std.debug.print("parsing header took {D}\n", .{elapsed});
+
+            timer.reset();
 
             const route_handler = if (try self.router.findHandler(arena, url.path, method, &req.params)) |handler|
                 handler
             else
                 defaultRoute;
 
+            elapsed = timer.lap();
+            std.debug.print("finding route took {D}\n", .{elapsed});
             var res: Response = .{};
 
+            timer.reset();
             if (comptime has_ctx) {
                 try route_handler(io, arena, &req, &res, &self.ctx);
             } else {
                 try route_handler(io, arena, &req, &res);
             }
+            elapsed = timer.lap();
+            std.debug.print("route_handler took {D}\n", .{elapsed});
 
+            timer.reset();
             try out.print("{f}", .{res});
             try out.flush();
+            elapsed = timer.lap();
+            std.debug.print("printing respone took {D}\n", .{elapsed});
         }
 
         fn defaultRouteWithCtx(_: Io, _: Allocator, _: *Request, res: *Response, _: *Context) !void {

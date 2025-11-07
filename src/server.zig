@@ -65,7 +65,7 @@ pub fn Server(comptime Context: type) type {
             while (true) {
                 // TODO: set timeout
                 const conn = try tcp_server.accept(io);
-                try queue.putOne(io, conn);
+                queue.putOneUncancelable(io, conn);
             }
         }
 

@@ -82,7 +82,7 @@ pub fn main() !void {
         try cache.addDirectory(io, gpa, PUBLIC_DIR);
 
         const elapsed = timer.read();
-        log.info("cache took {} ms to generate", .{elapsed / std.time.ns_per_ms});
+        log.info("cache took {D} to generate", .{elapsed});
     }
 
     var cache_it = cache.entries.iterator();

@@ -39,10 +39,11 @@ pub fn Server(comptime Context: type) type {
             defer std.debug.print("listen completed\n", .{});
             const address = try net.IpAddress.parseIp4(addr, port);
 
+            const jobs = 64;
             var thread_pool: std.Thread.Pool = undefined;
             try thread_pool.init(.{
                 .allocator = gpa,
-                .n_jobs = 64,
+                .n_jobs = jobs,
             });
 
             const buffer = try gpa.alloc(net.Stream, 65_536);
@@ -57,16 +58,14 @@ pub fn Server(comptime Context: type) type {
             });
             defer tcp_server.deinit(io);
 
-            for (0..128) |_| {
+            for (0..jobs) |_| {
                 try thread_pool.spawn(accept, .{ self, io, gpa, &queue });
             }
 
-            var timer = try std.time.Timer.start();
             while (true) {
+                // TODO: set timeout
                 const conn = try tcp_server.accept(io);
                 try queue.putOne(io, conn);
-                const elapsed = timer.lap();
-                std.debug.print("accepting took {D}\n", .{elapsed});
             }
         }
 

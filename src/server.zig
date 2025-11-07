@@ -121,9 +121,13 @@ pub fn Server(comptime Context: type) type {
             var s = std.http.Server.init(in, out);
 
             var keep_alive: bool = true;
-            while (true) {
-                var req = s.receiveHead() catch {
-                    return;
+            while (keep_alive) {
+                var req = s.receiveHead() catch |err| switch (err) {
+                    error.HttpConnectionClosing => return,
+                    else => {
+                        log.err("Failed to recieve head: {t}", .{err});
+                        return;
+                    },
                 };
                 keep_alive = req.head.keep_alive;
 

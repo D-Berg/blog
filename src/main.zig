@@ -26,6 +26,7 @@ const PORT = 6969;
 const Context = struct {
     gpa: Allocator,
     cache: *Cache,
+    io: Io,
 };
 
 pub fn main() !void {
@@ -48,13 +49,17 @@ pub fn main() !void {
     var cache: Cache = .empty;
     defer cache.deinit(gpa);
 
-    var server: http.Server(Context) = .init(Context{ .cache = &cache, .gpa = gpa });
-    defer server.deinit(gpa);
-
     var threaded_io: Io.Threaded = .init(gpa);
     defer threaded_io.deinit();
 
     const io = threaded_io.io();
+
+    var server: http.Server(Context) = .init(Context{
+        .cache = &cache,
+        .gpa = gpa,
+        .io = io,
+    });
+    defer server.deinit(gpa);
 
     // set allocator for c libs
     zalloc.allocator = gpa;
@@ -100,9 +105,11 @@ pub fn main() !void {
     std.debug.print("main closed\n", .{});
 }
 
-fn index(io: Io, arena: Allocator, req: *http.Request, res: *http.Response, ctx: *Context) !void {
+fn index(arena: Allocator, req: *std.http.Server.Request, ctx: *Context) !void {
+    _ = arena;
     const cache = ctx.cache;
     const gpa = ctx.gpa;
+    const io = ctx.io;
 
     var update_future = io.async(Cache.update, .{ cache, io, gpa, PUBLIC_DIR });
     defer update_future.cancel(io) catch {};
@@ -113,29 +120,34 @@ fn index(io: Io, arena: Allocator, req: *http.Request, res: *http.Response, ctx:
     try update_future.await(io);
     log_client_future.await(io);
 
-    log.debug("url = {s}", .{req.url.path});
-    const path = req.url.path;
+    const path = req.head.target;
 
     if (std.mem.eql(u8, path, "/")) {
-        res.content = cache.get("index").?.content;
+        try req.respond(cache.get("index").?.content, .{});
     } else if (std.mem.eql(u8, path, "/style.css")) {
-        res.content = files.STYLE;
-        res.content_type = .@"text/css";
+        // res.content = files.STYLE;
+        // res.content_type = .@"text/css";
+        try req.respond(files.STYLE, .{});
     } else if (std.mem.eql(u8, path, "/favicon.ico")) {
-        res.content = files.FAVICON;
-        res.content_type = .@"image/x-icon";
+        // res.content = files.FAVICON;
+        // res.content_type = .@"image/x-icon";
+        try req.respond(files.STYLE, .{});
     } else if (cache.get(path)) |file| {
-        log.debug("found file for path {s}", .{path});
-        res.content = try arena.dupe(u8, file.content);
+        // log.debug("found file for path {s}", .{path});
+        try req.respond(file.content, .{});
     } else {
-        res.content = files.NOT_FOUND;
+        try req.respond(files.NOT_FOUND, .{});
     }
 }
 
 /// Logs the client ip and port forwarded by caddy
-fn logClient(req: *http.Request) void {
-    if (req.headers.get("x-forwarded-for")) |caddy_origin| {
-        log.info("requested from: {s}", .{caddy_origin});
+fn logClient(req: *std.http.Server.Request) void {
+    var h_it = req.iterateHeaders();
+    while (h_it.next()) |header| {
+        if (std.mem.eql(u8, "x-forwarded-for", header.name)) {
+            const caddy_origin = header.value;
+            log.info("requested from: {s}", .{caddy_origin});
+        }
     }
 }
 

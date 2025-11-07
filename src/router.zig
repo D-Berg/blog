@@ -3,9 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const http = @import("http.zig");
 
-const Request = http.Request;
-const Response = http.Response;
-const Method = http.Method;
+const Method = std.http.Method;
 const assert = std.debug.assert;
 
 pub fn Router(comptime Context: type) type {
@@ -40,15 +38,11 @@ pub fn Router(comptime Context: type) type {
         node_idx: NodeId = .root,
 
         pub const RouteHandler = if (Context == void) *const fn (
-            Io,
             arena: Allocator,
-            *Request,
-            *Response,
+            *std.http.Server.Request,
         ) anyerror!void else *const fn (
-            Io,
             arena: Allocator,
-            *Request,
-            *Response,
+            *std.http.Server.Request,
             ctx: *Context,
         ) anyerror!void;
 

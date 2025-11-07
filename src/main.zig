@@ -125,15 +125,10 @@ fn index(arena: Allocator, req: *std.http.Server.Request, ctx: *Context) !void {
     if (std.mem.eql(u8, path, "/")) {
         try req.respond(cache.get("index").?.content, .{});
     } else if (std.mem.eql(u8, path, "/style.css")) {
-        // res.content = files.STYLE;
-        // res.content_type = .@"text/css";
         try req.respond(files.STYLE, .{});
     } else if (std.mem.eql(u8, path, "/favicon.ico")) {
-        // res.content = files.FAVICON;
-        // res.content_type = .@"image/x-icon";
         try req.respond(files.STYLE, .{});
     } else if (cache.get(path)) |file| {
-        // log.debug("found file for path {s}", .{path});
         try req.respond(file.content, .{});
     } else {
         try req.respond(files.NOT_FOUND, .{});

@@ -74,8 +74,6 @@ pub fn Server(comptime Context: type) type {
             defer arena_impl.deinit();
 
             const arena = arena_impl.allocator();
-            // _ = arena;
-            // _ = self;
 
             const read_buf: []u8 = gpa.alloc(u8, 8192) catch |err| {
                 log.err("couldnt allocate read buf: {t}", .{err});

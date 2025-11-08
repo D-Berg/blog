@@ -121,7 +121,9 @@ pub fn Server(comptime Context: type) type {
             var keep_alive: bool = true;
             while (keep_alive) {
                 var req = s.receiveHead() catch |err| switch (err) {
-                    error.HttpConnectionClosing => return,
+                    error.HttpConnectionClosing,
+                    error.ReadFailed,
+                    => return,
                     else => {
                         log.err("Failed to recieve head: {t}", .{err});
                         return;

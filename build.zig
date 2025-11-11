@@ -10,12 +10,17 @@ pub fn build(b: *std.Build) !void {
     const optimize = b.standardOptimizeOption(.{});
 
     const strip = b.option(bool, "strip", "strip binary of debug info") orelse false;
+    const use_heap = b.option(bool, "heap", "use heap allocator") orelse true;
+
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "use_heap", use_heap);
 
     const mod = makeModule(b, target, optimize, strip);
     const exe = b.addExecutable(.{
         .name = "blog",
         .root_module = mod,
     });
+    mod.addOptions("build_options", build_options);
 
     b.installArtifact(exe);
 

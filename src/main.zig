@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 
 const zalloc = @import("zalloc");
 
@@ -20,7 +21,10 @@ pub const std_options: std.Options = .{
     },
 };
 
-var global_buf: [4 * 1024 * 1024]u8 = undefined;
+const MiB = 1024 * 1024;
+
+// TODO: set build option of size
+var global_buf: [16 * MiB]u8 = undefined;
 var fba_impl: std.heap.FixedBufferAllocator = .init(&global_buf);
 
 const ADDRESS = "0.0.0.0";
@@ -52,12 +56,12 @@ pub fn main() !void {
         .flags = 0,
     }, null);
 
-    const use_heap: bool = false;
     const gpa, const is_debug = gpa: {
-        if (!use_heap) {
+        if (!build_options.use_heap) {
             log.info("using fixed buffer allocator of {B}", .{global_buf.len});
             break :gpa .{ fba_impl.threadSafeAllocator(), false };
         }
+        log.info("using heap allocator", .{});
         break :gpa switch (builtin.mode) {
             .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
             .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },

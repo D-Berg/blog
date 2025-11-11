@@ -20,7 +20,8 @@ pub const std_options: std.Options = .{
     },
 };
 
-// var global_buf: [4 * 1024 * 1024]u8 = undefined;
+var global_buf: [4 * 1024 * 1024]u8 = undefined;
+var fba_impl: std.heap.FixedBufferAllocator = .init(&global_buf);
 
 const ADDRESS = "0.0.0.0";
 const PORT = 6969;
@@ -51,7 +52,12 @@ pub fn main() !void {
         .flags = 0,
     }, null);
 
+    const use_heap: bool = false;
     const gpa, const is_debug = gpa: {
+        if (!use_heap) {
+            log.info("using fixed buffer allocator of {B}", .{global_buf.len});
+            break :gpa .{ fba_impl.threadSafeAllocator(), false };
+        }
         break :gpa switch (builtin.mode) {
             .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
             .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
@@ -68,8 +74,6 @@ pub fn main() !void {
     };
 
     // TODO: test using fba
-    // var fba_impl: std.heap.FixedBufferAllocator = .init(&global_buf);
-    // const gpa = fba_impl.threadSafeAllocator();
 
     var cache: Cache = .empty;
     defer cache.deinit(gpa);

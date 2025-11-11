@@ -78,7 +78,7 @@ pub fn Server(comptime Context: type) type {
                 var conn_fut = io.async(Io.net.Server.accept, .{ &tcp_server, io });
                 defer _ = conn_fut.cancel(io) catch {};
 
-                var timeout_fut = io.async(Io.sleep, .{ io, Io.Duration.fromMilliseconds(100), Io.Clock.real });
+                var timeout_fut = io.async(sleep, .{ io, 100 });
                 defer timeout_fut.cancel(io) catch {};
 
                 switch (try io.select(.{
@@ -207,6 +207,11 @@ pub fn Server(comptime Context: type) type {
             try req.respond(not_found, .{ .status = .not_found });
         }
     };
+}
+
+// TODO: remove when https://github.com/ziglang/zig/issues/25900 is resolved
+fn sleep(io: Io, duration: i64) !void {
+    try io.sleep(.fromMilliseconds(duration), .real);
 }
 
 const not_found =

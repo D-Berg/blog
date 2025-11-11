@@ -20,6 +20,8 @@ pub const std_options: std.Options = .{
     },
 };
 
+// var global_buf: [4 * 1024 * 1024]u8 = undefined;
+
 const ADDRESS = "0.0.0.0";
 const PORT = 6969;
 
@@ -29,7 +31,26 @@ const Context = struct {
     io: Io,
 };
 
+var n_reqs: usize = 0;
+
+fn shutdown(_: std.posix.SIG) callconv(.c) void {
+    http.should_shutdown.* = true;
+    n_reqs += 1;
+    if (n_reqs > 1) std.process.exit(1);
+}
+
 pub fn main() !void {
+    std.posix.sigaction(std.posix.SIG.INT, &.{
+        .handler = .{ .handler = shutdown },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &.{
+        .handler = .{ .handler = shutdown },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    }, null);
+
     const gpa, const is_debug = gpa: {
         break :gpa switch (builtin.mode) {
             .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
@@ -45,6 +66,10 @@ pub fn main() !void {
             log.info("no leaks", .{});
         }
     };
+
+    // TODO: test using fba
+    // var fba_impl: std.heap.FixedBufferAllocator = .init(&global_buf);
+    // const gpa = fba_impl.threadSafeAllocator();
 
     var cache: Cache = .empty;
     defer cache.deinit(gpa);
@@ -63,19 +88,6 @@ pub fn main() !void {
 
     // set allocator for c libs
     zalloc.allocator = gpa;
-
-    // call our shutdown function (below) when
-    // SIGINT or SIGTERM are received
-    // std.posix.sigaction(std.posix.SIG.INT, &.{
-    //     .handler = .{ .handler = shutdown },
-    //     .mask = std.posix.empty_sigset,
-    //     .flags = 0,
-    // }, null);
-    // std.posix.sigaction(std.posix.SIG.TERM, &.{
-    //     .handler = .{ .handler = shutdown },
-    //     .mask = std.posix.empty_sigset,
-    //     .flags = 0,
-    // }, null);
 
     {
         var timer = try std.time.Timer.start();
@@ -101,8 +113,6 @@ pub fn main() !void {
 
     // Starts the server, this is blocking.
     try server.listen(io, gpa, ADDRESS, PORT);
-
-    std.debug.print("main closed\n", .{});
 }
 
 fn index(arena: Allocator, req: *std.http.Server.Request, ctx: *Context) !void {

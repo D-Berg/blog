@@ -1,6 +1,8 @@
 const std = @import("std");
-pub const Server = @import("server.zig").Server;
+const server = @import("server.zig");
+pub const Server = server.Server;
 pub const Router = @import("Router.zig").Router;
+pub const should_shutdown: *bool = &server.should_shutdown;
 
 pub const Method = enum {
     GET,

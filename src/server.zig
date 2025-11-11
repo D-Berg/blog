@@ -12,6 +12,13 @@ const Url = http.Url;
 const Request = http.Request;
 const Response = http.Response;
 
+pub var should_shutdown: bool = false;
+
+const ConnOrShutdown = union(enum) {
+    conn: Io.net.Stream,
+    shutdown: void,
+};
+
 pub fn Server(comptime Context: type) type {
     const has_ctx = comptime (Context != void);
     return struct {
@@ -28,27 +35,23 @@ pub fn Server(comptime Context: type) type {
         }
 
         pub fn deinit(self: *Self, gpa: Allocator) void {
-            _ = self;
-            _ = gpa;
-            // TODO: deinit router
-            // self.router.routes.deinit(gpa);
+            self.router.deinit(gpa);
         }
 
         // blocks
         pub fn listen(self: *Self, io: Io, gpa: Allocator, addr: []const u8, port: u16) !void {
-            defer std.debug.print("listen completed\n", .{});
             const address = try net.IpAddress.parseIp4(addr, port);
 
-            const jobs = 64;
-            var thread_pool: std.Thread.Pool = undefined;
-            try thread_pool.init(.{
-                .allocator = gpa,
-                .n_jobs = jobs,
-            });
+            const threads = try gpa.alloc(std.Thread, 64);
+            defer gpa.free(threads);
 
-            const buffer = try gpa.alloc(net.Stream, 65_536);
+            const queue_size = 65_546;
+
+            const buffer = try gpa.alloc(ConnOrShutdown, @max(threads.len, queue_size));
+            defer gpa.free(buffer);
+
             log.debug("allocated {B}", .{buffer.len * @sizeOf(net.Stream)});
-            var queue: Io.Queue(net.Stream) = .init(buffer);
+            var queue: Io.Queue(ConnOrShutdown) = .init(buffer);
 
             var tcp_server = try address.listen(io, .{
                 .mode = .stream,
@@ -58,18 +61,47 @@ pub fn Server(comptime Context: type) type {
             });
             defer tcp_server.deinit(io);
 
-            for (0..jobs) |_| {
-                try thread_pool.spawn(accept, .{ self, io, gpa, &queue });
+            var spawned: usize = 0;
+            errdefer for (0..spawned) |i| {
+                threads[i].join();
+            };
+            for (threads) |*thread| {
+                thread.* = try std.Thread.spawn(.{ .allocator = gpa }, accept, .{ self, io, gpa, &queue });
+                spawned += 1;
             }
 
-            while (true) {
+            while (!should_shutdown) {
                 // TODO: set timeout
-                const conn = try tcp_server.accept(io);
-                queue.putOneUncancelable(io, conn);
+                var conn_fut = io.async(Io.net.Server.accept, .{ &tcp_server, io });
+                defer _ = conn_fut.cancel(io) catch {};
+
+                var timeout_fut = io.async(Io.sleep, .{ io, Io.Duration.fromMilliseconds(100), Io.Clock.real });
+                defer timeout_fut.cancel(io) catch {};
+
+                switch (try io.select(.{
+                    .conn_fut = &conn_fut,
+                    .timeout_fut = &timeout_fut,
+                })) {
+                    .conn_fut => |conn| {
+                        queue.putOneUncancelable(io, .{ .conn = try conn });
+                    },
+                    .timeout_fut => {},
+                }
             }
+
+            std.debug.print("waiting for threads...", .{});
+
+            for (0..threads.len) |_| queue.putOneUncancelable(io, .shutdown);
+
+            for (threads) |*thread| {
+                thread.join();
+            }
+            log.info("all threads joined", .{});
         }
 
-        fn accept(self: *Self, io: Io, gpa: Allocator, queue: *Io.Queue(net.Stream)) void {
+        fn accept(self: *Self, io: Io, gpa: Allocator, queue: *Io.Queue(ConnOrShutdown)) void {
+            defer log.info("finished accepting", .{});
+
             var arena_impl: std.heap.ArenaAllocator = .init(gpa);
             defer arena_impl.deinit();
 
@@ -87,13 +119,18 @@ pub fn Server(comptime Context: type) type {
             };
             defer gpa.free(write_buf);
 
-            while (true) {
-                @memset(write_buf, 0); // undefined;
-                @memset(read_buf, 0); // undefined;
-
-                const stream = queue.getOne(io) catch |err| {
+            while (!should_shutdown) {
+                const maybe_stream = queue.getOne(io) catch |err| {
                     log.err("Failed to get stream: {t}", .{err});
                     continue;
+                };
+
+                const stream = switch (maybe_stream) {
+                    .conn => |stream| stream,
+                    .shutdown => {
+                        log.info("thread got shutdown req", .{});
+                        return;
+                    },
                 };
                 defer stream.close(io);
 
@@ -119,7 +156,7 @@ pub fn Server(comptime Context: type) type {
             var s = std.http.Server.init(in, out);
 
             var keep_alive: bool = true;
-            while (keep_alive) {
+            while (keep_alive and !should_shutdown) {
                 var req = s.receiveHead() catch |err| switch (err) {
                     error.HttpConnectionClosing,
                     error.ReadFailed,

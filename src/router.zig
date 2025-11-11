@@ -46,6 +46,13 @@ pub fn Router(comptime Context: type) type {
             ctx: *Context,
         ) anyerror!void;
 
+        pub fn deinit(self: *Self, gpa: Allocator) void {
+            for (self.nodes.values()) |*node| {
+                node.children.deinit(gpa);
+            }
+            self.nodes.deinit(gpa);
+        }
+
         pub fn get(self: *Self, gpa: Allocator, path: []const u8, handler: RouteHandler) !void {
             try self.addRoute(gpa, path, handler, .GET);
         }

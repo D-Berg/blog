@@ -73,6 +73,7 @@ pub fn Server(comptime Context: type) type {
                 spawned += 1;
             }
 
+            log.info("listening on {f} with {d} threads", .{ address, spawned });
             while (!should_shutdown) {
                 // TODO: set timeout
                 var conn_fut = io.async(Io.net.Server.accept, .{ &tcp_server, io });
@@ -92,8 +93,6 @@ pub fn Server(comptime Context: type) type {
                 }
             }
 
-            std.debug.print("waiting for threads...", .{});
-
             for (0..threads.len) |_| queue.putOneUncancelable(io, .shutdown);
 
             for (threads) |*thread| {
@@ -103,7 +102,7 @@ pub fn Server(comptime Context: type) type {
         }
 
         fn accept(self: *Self, io: Io, gpa: Allocator, queue: *Io.Queue(ConnOrShutdown)) void {
-            defer log.info("finished accepting", .{});
+            defer log.debug("finished accepting", .{});
 
             var arena_impl: std.heap.ArenaAllocator = .init(gpa);
             defer arena_impl.deinit();
@@ -131,7 +130,7 @@ pub fn Server(comptime Context: type) type {
                 const stream = switch (maybe_stream) {
                     .conn => |stream| stream,
                     .shutdown => {
-                        log.info("thread got shutdown req", .{});
+                        log.debug("thread got shutdown req", .{});
                         return;
                     },
                 };

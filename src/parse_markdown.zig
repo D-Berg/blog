@@ -60,9 +60,10 @@ pub fn generateHtml(gpa: Allocator, markdown: []const u8, template_str: []const 
 }
 
 pub fn getZON(markdown: []const u8) ?[]const u8 {
-    const zon_start = if (std.mem.indexOf(u8, markdown, "%%")) |idx| idx + 2 else return null;
+    std.debug.print("finding zon in {s}", .{markdown});
+    const zon_start = if (std.mem.find(u8, markdown, "%%")) |idx| idx + 2 else return null;
 
-    const zon_end = std.mem.lastIndexOf(u8, markdown[zon_start..], "%%") orelse return null;
+    const zon_end = std.mem.findLast(u8, markdown[zon_start..], "%%") orelse return null;
 
     return markdown[zon_start..(zon_end + 1)];
 }
@@ -82,9 +83,20 @@ pub fn metadata(gpa: Allocator, markdown: []const u8) !?MetaData {
 
     const arena = arena_impl.allocator();
 
+    std.debug.print("getting meta_data\n", .{});
     if (getZON(markdown)) |zon_str| {
+        std.debug.print("zon = '{s}'\n", .{zon_str});
+        // TODO: use a buffer
         const zon_str_Z = try arena.dupeZ(u8, zon_str);
-        const meta_data = try std.zon.parse.fromSliceAlloc(MetaData, gpa, zon_str_Z, null, .{});
+
+        var diag = std.zon.parse.Diagnostics{};
+        defer diag.deinit(gpa);
+
+        const meta_data = std.zon.parse.fromSliceAlloc(MetaData, gpa, zon_str_Z, &diag, .{}) catch |err| {
+            std.debug.print("{f}\n", .{diag});
+            return err;
+        };
+        std.debug.print("meta_data = {}\n", .{meta_data});
         return meta_data;
     }
 

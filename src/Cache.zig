@@ -136,6 +136,7 @@ fn iterateDir(
 
                 if (entry.name[0] == '.') continue; // skip hidden file
 
+                std.debug.print("adding file: {s}\n", .{entry.name});
                 try self.entries.ensureUnusedCapacity(gpa, 1);
                 const file_handle = try dir.openFile(entry.name, .{ .mode = .read_only });
 
@@ -167,11 +168,13 @@ fn iterateDir(
                             cache_file.deinit(gpa);
                             continue;
                         };
+                        std.debug.print("generated html\n", .{});
 
+                        defer gpa.free(content);
                         cache_file.content = html;
-                        gpa.free(content);
 
                         cache_file.meta_data = try parse_markdown.metadata(gpa, content);
+                        std.debug.print("got metadata\n", .{});
 
                         const tmp_key = key;
                         key = try std.fmt.allocPrint(gpa, "{s}/{s}.html", .{ dir_path, entry.name[0..idx] });

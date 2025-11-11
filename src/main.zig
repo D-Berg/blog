@@ -102,13 +102,6 @@ pub fn main() !void {
         log.debug("cache contain: {s}", .{entry.key_ptr.*});
     }
 
-    // We pass a "void" handler. This is the simplest, but limits what we can do
-    // The last parameter is an instance of our handler. Since we have
-    // a void handler, we pass a void value: i.e. {}.
-
-    // Register routes. The last parameter is a Route Config. For these basic
-    // examples, we aren't using it.
-    // Other support methods: post, put, delete, head, trace, options and all
     try server.router.get(gpa, "/*", index);
 
     // Starts the server, this is blocking.

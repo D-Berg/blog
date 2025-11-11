@@ -62,9 +62,12 @@ pub fn Server(comptime Context: type) type {
             defer tcp_server.deinit(io);
 
             var spawned: usize = 0;
-            errdefer for (0..spawned) |i| {
-                threads[i].join();
-            };
+            errdefer {
+                for (0..spawned) |_| queue.putOneUncancelable(io, .shutdown);
+                for (0..spawned) |i| {
+                    threads[i].join();
+                }
+            }
             for (threads) |*thread| {
                 thread.* = try std.Thread.spawn(.{ .allocator = gpa }, accept, .{ self, io, gpa, &queue });
                 spawned += 1;

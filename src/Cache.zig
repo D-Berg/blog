@@ -26,13 +26,11 @@ pub const empty = Cache{
 };
 
 const File = struct {
-    handle: ?std.fs.File = null, // doesnt need to be tied to a physical file
     content: []const u8,
     meta_data: ?MetaData = null,
 
     fn deinit(self: *File, gpa: Allocator) void {
         gpa.free(self.content);
-        if (self.handle) |handle| handle.close();
         if (self.meta_data) |meta_data| meta_data.deinit(gpa);
     }
 };
@@ -139,6 +137,7 @@ fn iterateDir(
                 std.debug.print("adding file: {s}\n", .{entry.name});
                 try self.entries.ensureUnusedCapacity(gpa, 1);
                 const file_handle = try dir.openFile(entry.name, .{ .mode = .read_only });
+                defer file_handle.close();
 
                 var key = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, entry.name });
                 errdefer gpa.free(key);
@@ -154,7 +153,6 @@ fn iterateDir(
 
                 var cache_file: File = .{
                     .content = content,
-                    .handle = file_handle,
                 };
                 errdefer cache_file.deinit(gpa);
 
@@ -194,16 +192,18 @@ fn makeIndex(self: *Cache, gpa: Allocator, arena: Allocator) !void {
     var articles_entries: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     var entry_template: Template = .init(ENTRY_TEMPLATE);
 
-    var file_it = self.entries.iterator();
+    const file_count = self.entries.count();
+    try articles_entries.ensureUnusedCapacity(arena, file_count);
 
-    while (file_it.next()) |hm_entry| {
-        const file = hm_entry.value_ptr;
-        const key = hm_entry.key_ptr.*;
+    var file_it = self.entries.iterator();
+    while (file_it.next()) |entry| {
+        const file = entry.value_ptr;
+        const path = entry.key_ptr.*;
         if (file.meta_data) |meta_data| {
-            try articles_entries.put(arena, meta_data.date, try entry_template.insert(arena, .{
+            articles_entries.putAssumeCapacity(meta_data.date, try entry_template.insert(arena, .{
                 .title = meta_data.title,
                 .date = meta_data.date,
-                .link = key,
+                .link = path,
                 .content = try arena.dupe(u8, "TODO"),
             }));
         }
@@ -213,7 +213,8 @@ fn makeIndex(self: *Cache, gpa: Allocator, arena: Allocator) !void {
 
     const index = try parse_markdown.generateIndex(gpa, INDEX_TEMPLATE, articles_entries.entries.items(.value));
 
-    try self.entries.put(gpa, try gpa.dupe(u8, "index"), .{ .content = index });
+    try self.entries.ensureUnusedCapacity(gpa, 1);
+    self.entries.putAssumeCapacity(try gpa.dupe(u8, "index"), .{ .content = index });
 }
 
 const SortDates = struct {

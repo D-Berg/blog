@@ -42,7 +42,8 @@ pub fn Server(comptime Context: type) type {
         pub fn listen(self: *Self, io: Io, gpa: Allocator, addr: []const u8, port: u16) !void {
             const address = try net.IpAddress.parseIp4(addr, port);
 
-            const threads = try gpa.alloc(std.Thread, 64);
+            const n_threads = 4 * (std.Thread.getCpuCount() catch 1);
+            const threads = try gpa.alloc(std.Thread, n_threads);
             defer gpa.free(threads);
 
             const queue_size = 65_546;

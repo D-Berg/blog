@@ -2,6 +2,7 @@ const std = @import("std");
 const Build = std.Build;
 const Options = Build.Step.Options;
 const log = std.log.scoped(.build);
+const manifest = @import("build.zig.zon");
 
 const zalloc = @import("zalloc");
 
@@ -9,11 +10,21 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    var sem_ver = try std.SemanticVersion.parse(manifest.version);
+
+    const git_hash = b.run(&.{ "git", "rev-parse", "--short", "HEAD" });
+    if (std.mem.findScalar(u8, git_hash, '\n')) |idx| {
+        sem_ver.build = git_hash[0..idx];
+    } else {
+        sem_ver.build = git_hash;
+    }
+
     const strip = b.option(bool, "strip", "strip binary of debug info") orelse false;
     const use_heap = b.option(bool, "heap", "use heap allocator") orelse true;
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "use_heap", use_heap);
+    build_options.addOption(std.SemanticVersion, "version", sem_ver);
 
     const mod = makeModule(b, target, optimize, strip);
     const exe = b.addExecutable(.{

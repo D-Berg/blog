@@ -56,6 +56,7 @@ pub fn main() !void {
         .flags = 0,
     }, null);
 
+    log.info("version: {f}", .{build_options.version});
     const gpa, const is_debug = gpa: {
         if (!build_options.use_heap) {
             log.info("using fixed buffer allocator of {B}", .{global_buf.len});

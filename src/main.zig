@@ -77,8 +77,6 @@ pub fn main() !void {
         }
     };
 
-    // TODO: test using fba
-
     var cache: Cache = .empty;
     defer cache.deinit(gpa);
 

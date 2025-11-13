@@ -64,6 +64,7 @@ pub fn Server(comptime Context: type) type {
 
             var spawned: usize = 0;
             errdefer {
+                // send cancelation request
                 for (0..spawned) |_| queue.putOneUncancelable(io, .shutdown);
                 for (0..spawned) |i| {
                     threads[i].join();
@@ -76,7 +77,6 @@ pub fn Server(comptime Context: type) type {
 
             log.info("listening on {f} with {d} threads", .{ address, spawned });
             while (!should_shutdown) {
-                // TODO: set timeout
                 var conn_fut = io.async(Io.net.Server.accept, .{ &tcp_server, io });
                 defer _ = conn_fut.cancel(io) catch {};
 

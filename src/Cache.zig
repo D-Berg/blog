@@ -201,7 +201,7 @@ fn makeIndex(self: *Cache, gpa: Allocator, arena: Allocator) !void {
                 .title = meta_data.title,
                 .date = meta_data.date,
                 .link = path,
-                .content = try arena.dupe(u8, "TODO"),
+                .content = meta_data.preview,
             }));
         }
     }

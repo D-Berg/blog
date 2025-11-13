@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const log = std.log;
 
 const MetaData = @This();
 
@@ -28,7 +29,7 @@ test "fromZon" {
     defer diag.deinit(gpa);
 
     var meta_data = std.zon.parse.fromSliceAlloc(MetaData, gpa, zon_str, &diag, .{}) catch |err| {
-        std.debug.print("{f}\n", .{diag});
+        std.debug.print("failed to create metadata from zon: {f}\n", .{diag});
         return err;
     };
     defer meta_data.deinit(gpa);

@@ -74,10 +74,12 @@ pub fn pull(io: Io) !void {
 
 test "git" {
     const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
     _ = try std.process.Child.run(.{
         .allocator = gpa,
         .argv = &.{ "rm", "-rf", "public" },
     });
-    try clone("https://github.com/D-Berg/zalloc.git");
-    try pull();
+    try clone(io, "https://github.com/D-Berg/zalloc.git");
+    try pull(io);
 }

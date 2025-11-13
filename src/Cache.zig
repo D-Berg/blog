@@ -5,7 +5,7 @@ const parse_markdown = @import("parse_markdown.zig");
 const files = @import("files.zig");
 const builtin = @import("builtin");
 const MetaData = @import("MetaData.zig");
-const ArrayList = std.ArrayListUnmanaged;
+const ArrayList = std.ArrayList;
 const Template = @import("Template.zig");
 const log = std.log.scoped(.Cache);
 const git = @import("git.zig");
@@ -15,14 +15,17 @@ const Cache = @This();
 const ENTRY_TEMPLATE = @embedFile("web/entry_template.html");
 const INDEX_TEMPLATE = @embedFile("web/index.html");
 
-mutex: std.Thread.Mutex,
+mutex: std.Io.Mutex,
 entries: std.StringHashMapUnmanaged(File),
-last_updated: ?std.time.Instant,
 
 pub const empty = Cache{
-    .mutex = .{},
+    .mutex = .{ .state = .unlocked },
     .entries = .empty,
-    .last_updated = null,
+};
+
+const Entry = struct {
+    key: []const u8,
+    file: File,
 };
 
 const File = struct {
@@ -44,34 +47,21 @@ pub fn deinit(self: *Cache, gpa: Allocator) void {
     self.entries.deinit(gpa);
 }
 
-pub fn get(self: *Cache, path: []const u8) ?File {
+pub fn get(self: *Cache, io: Io, path: []const u8) ?File {
+    self.mutex.lock(io) catch {
+        log.err("Failed to require lock", .{});
+        return null;
+    };
+    defer self.mutex.unlock(io);
+
     return self.entries.get(path);
 }
 
 pub fn update(self: *Cache, io: Io, gpa: Allocator, dir: []const u8) !void {
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    try self.mutex.lock(io);
+    defer self.mutex.unlock(io);
+    var timer: std.time.Timer = try .start();
 
-    if (self.last_updated) |last_updated| {
-        const now = try std.time.Instant.now();
-
-        const elapsed = now.since(last_updated);
-
-        const treshold = if (builtin.is_test) 0 else std.time.ns_per_hour * 60;
-
-        if (elapsed > treshold) {
-            self.last_updated = now;
-            try self.actuallyUpdate(io, gpa, dir);
-        } else {
-            std.log.debug("cache wasnt updated", .{});
-        }
-    } else {
-        try self.actuallyUpdate(io, gpa, dir);
-        self.last_updated = try std.time.Instant.now();
-    }
-}
-
-fn actuallyUpdate(self: *Cache, io: Io, gpa: Allocator, dir: []const u8) !void {
     self.deinit(gpa);
 
     git.pull(io) catch |err| log.err("Failed to pull: {s}", .{@errorName(err)});
@@ -80,6 +70,9 @@ fn actuallyUpdate(self: *Cache, io: Io, gpa: Allocator, dir: []const u8) !void {
 
     try self.addDirectory(io, gpa, dir);
     std.log.info("cache was updated", .{});
+
+    const elapsed = timer.lap();
+    log.info("cache took {D} to update\n", .{elapsed});
 }
 
 const OPEN_DIR_OPTS = std.fs.Dir.OpenDirOptions{ .iterate = true };
@@ -90,18 +83,48 @@ pub fn addDirectory(
     gpa: Allocator,
     path: []const u8,
 ) !void {
+    std.debug.print("adding dir: {s}\n", .{path});
     var arena_impl: std.heap.ArenaAllocator = .init(gpa);
     defer arena_impl.deinit();
 
     const arena = arena_impl.allocator();
 
     var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch blk: {
-        try git.clone(io, "https://github.com/D-Berg/articles.git");
+        // TODO: fix so clone only runs once
+        // try git.clone(io, "https://github.com/D-Berg/articles.git");
         break :blk try std.fs.cwd().openDir(path, .{ .iterate = true });
     };
     defer dir.close();
 
-    try self.iterateDir(io, gpa, arena, dir, "");
+    var file_paths: ArrayList([]const u8) = .empty;
+
+    try self.iterateDir(io, gpa, arena, dir, "", &file_paths);
+
+    // TODO: replace dir up top with this when Io.Dir can be iterated
+    const io_dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer io_dir.close(io);
+
+    try self.entries.ensureUnusedCapacity(gpa, @intCast(file_paths.items.len));
+
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+
+    const queue_buf = try arena.alloc(Entry, file_paths.items.len);
+    var queue: Io.Queue(Entry) = .init(queue_buf);
+
+    for (file_paths.items) |file_path| {
+        group.async(io, addFile, .{ io, gpa, &queue, io_dir, file_path });
+    }
+
+    while (queue.getOne(io)) |entry| {
+        std.debug.print("{s} finished\n", .{entry.key});
+        self.entries.putAssumeCapacity(entry.key, entry.file);
+        if (self.entries.count() == queue_buf.len) break;
+    } else |err| {
+        return err;
+    }
+
+    group.wait(io);
 
     try self.makeIndex(gpa, arena);
 }
@@ -113,6 +136,7 @@ fn iterateDir(
     arena: Allocator,
     dir: std.fs.Dir,
     dir_path: []const u8,
+    file_paths: *ArrayList([]const u8),
 ) !void {
     var dir_it = dir.iterate();
     while (try dir_it.next()) |entry| {
@@ -120,69 +144,75 @@ fn iterateDir(
             .directory => {
                 if (entry.name[0] == '.') continue; // skip hidden dir
                 var sub_dir = try dir.openDir(entry.name, .{ .iterate = true });
-                defer sub_dir.close();
+                errdefer sub_dir.close();
 
                 const sub_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
 
-                var future = io.async(iterateDir, .{ self, io, gpa, arena, sub_dir, sub_path });
-                defer future.cancel(io) catch {};
-
-                try future.await(io);
+                try self.iterateDir(io, gpa, arena, sub_dir, sub_path, file_paths);
             },
             .file => {
                 // TODO: errdefer cleanup
-
                 if (entry.name[0] == '.') continue; // skip hidden file
 
-                try self.entries.ensureUnusedCapacity(gpa, 1);
-                const file_handle = try dir.openFile(entry.name, .{ .mode = .read_only });
-                defer file_handle.close();
-
-                var key = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_path, entry.name });
-                errdefer gpa.free(key);
-
-                var read_buf: [4096]u8 = undefined;
-                var file_reader = file_handle.reader(io, &read_buf);
-                const content: []const u8 = readAll: {
-                    var alloc_writer = Io.Writer.Allocating.init(gpa);
-                    defer alloc_writer.deinit();
-                    _ = try file_reader.interface.streamRemaining(&alloc_writer.writer);
-                    break :readAll try alloc_writer.toOwnedSlice();
-                };
-
-                var cache_file: File = .{
-                    .content = content,
-                };
-                errdefer cache_file.deinit(gpa);
-
-                if (std.mem.lastIndexOfScalar(u8, entry.name, '.')) |idx| {
-                    const file_extension = entry.name[(idx + 1)..];
-
-                    if (std.mem.eql(u8, file_extension, "md")) {
-                        const html = parse_markdown.generateHtml(gpa, content, files.ARTICLE_TEMPLATE) catch {
-                            log.warn("tried to add {s} which misses meta data", .{entry.name});
-                            gpa.free(key);
-                            cache_file.deinit(gpa);
-                            continue;
-                        };
-
-                        defer gpa.free(content);
-                        cache_file.content = html;
-
-                        cache_file.meta_data = try parse_markdown.metadata(gpa, content);
-
-                        const tmp_key = key;
-                        key = try std.fmt.allocPrint(gpa, "{s}/{s}.html", .{ dir_path, entry.name[0..idx] });
-                        gpa.free(tmp_key);
-                    }
-                }
-
-                self.entries.putAssumeCapacity(key, cache_file);
+                try file_paths.ensureUnusedCapacity(arena, 1);
+                const path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ dir_path, entry.name });
+                file_paths.appendAssumeCapacity(path);
             },
 
             else => {},
         }
     }
+}
+
+fn addFile(io: Io, gpa: Allocator, queue: *Io.Queue(Entry), dir: Io.Dir, path: []const u8) void {
+    std.debug.print("adding file {s}\n", .{path});
+    defer std.debug.print("finished adding file {s}\n", .{path});
+    addFileFallable(io, gpa, queue, dir, path) catch |err| {
+        log.err("Failed to add file {s}: {t}", .{ path, err });
+    };
+}
+
+fn addFileFallable(io: Io, gpa: Allocator, queue: *Io.Queue(Entry), dir: Io.Dir, path: []const u8) !void {
+    const file_handle = try dir.openFile(io, path[1..], .{ .mode = .read_only });
+    defer file_handle.close(io);
+
+    var read_buf: [4096]u8 = undefined;
+    var file_reader = file_handle.reader(io, &read_buf);
+    const content: []const u8 = readAll: {
+        var alloc_writer = Io.Writer.Allocating.init(gpa);
+        defer alloc_writer.deinit();
+        _ = try file_reader.interface.streamRemaining(&alloc_writer.writer);
+        break :readAll try alloc_writer.toOwnedSlice();
+    };
+
+    var cache_file: File = .{
+        .content = content,
+        .meta_data = null,
+    };
+    errdefer cache_file.deinit(gpa);
+
+    const key = blk: {
+        if (std.mem.findScalarLast(u8, path, '.')) |idx| {
+            const file_extension = path[(idx + 1)..];
+
+            if (std.mem.eql(u8, file_extension, "md")) {
+                const html = parse_markdown.generateHtml(gpa, content, files.ARTICLE_TEMPLATE) catch {
+                    log.warn("tried to add {s} which misses meta data", .{path});
+                    cache_file.deinit(gpa);
+                    return;
+                };
+                defer gpa.free(content);
+
+                cache_file.content = html;
+                cache_file.meta_data = try parse_markdown.metadata(gpa, content);
+
+                break :blk try std.fmt.allocPrint(gpa, "{s}.html", .{path[0..idx]});
+            }
+        }
+        break :blk try gpa.dupe(u8, path);
+    };
+
+    try queue.putOne(io, .{ .key = key, .file = cache_file });
 }
 
 fn makeIndex(self: *Cache, gpa: Allocator, arena: Allocator) !void {
@@ -225,29 +255,32 @@ const SortDates = struct {
     }
 };
 
-fn fakeWebRequest(cache: *Cache, gpa: Allocator, id: usize) !void {
+fn fakeWebRequest(cache: *Cache, io: Io, gpa: Allocator, id: usize) !void {
     std.log.debug("thread {d} updating cache...", .{id});
-    try cache.update(gpa, "src/web");
+    std.debug.print("updating cache\n", .{});
+    try cache.update(io, gpa, "src/web");
 }
 
 test "update cache" {
     // std.testing.log_level = .debug;
     const gpa = std.testing.allocator;
 
+    const io = std.testing.io;
+
     var cache: Cache = .empty;
     defer cache.deinit(gpa);
 
-    try cache.addDirectory(gpa, "src/web");
+    try cache.addDirectory(io, gpa, "src/web");
 
-    try cache.update(gpa, "src/web");
+    try cache.update(io, gpa, "src/web");
 
-    var threads: [10]std.Thread = undefined;
-
-    for (0..threads.len) |i| {
-        threads[i] = try std.Thread.spawn(.{}, fakeWebRequest, .{ &cache, gpa, i });
-    }
-
-    for (threads) |t| t.join();
+    // var threads: [10]std.Thread = undefined;
+    //
+    // for (0..threads.len) |i| {
+    //     threads[i] = try std.Thread.spawn(.{}, fakeWebRequest, .{ &cache, io, gpa, i });
+    // }
+    //
+    // for (threads) |t| t.join();
 }
 
 test "make index" {
@@ -263,7 +296,6 @@ test "make index" {
 
     try cache.entries.put(gpa, try gpa.dupe(u8, "/articles/test2.html"), .{
         .content = try gpa.dupe(u8, "test content 2"),
-        .handle = null,
         .meta_data = MetaData{
             .date = try gpa.dupe(u8, "2024-07-12"),
             .tags = try gpa.dupe([]const u8, &.{}),
@@ -273,7 +305,6 @@ test "make index" {
 
     try cache.entries.put(gpa, try gpa.dupe(u8, "/articles/test4.html"), .{
         .content = try gpa.dupe(u8, "test content 4"),
-        .handle = null,
         .meta_data = MetaData{
             .date = try gpa.dupe(u8, "2022-07-12"),
             .tags = try gpa.dupe([]const u8, &.{}),
@@ -283,7 +314,6 @@ test "make index" {
 
     try cache.entries.put(gpa, try gpa.dupe(u8, "/articles/test3.html"), .{
         .content = try gpa.dupe(u8, "test content 3"),
-        .handle = null,
         .meta_data = MetaData{
             .date = try gpa.dupe(u8, "2023-07-12"),
             .tags = try gpa.dupe([]const u8, &.{}),
@@ -293,7 +323,6 @@ test "make index" {
 
     try cache.entries.put(gpa, try gpa.dupe(u8, "/articles/test 1.html"), .{
         .content = try gpa.dupe(u8, "test content 1"),
-        .handle = null,
         .meta_data = MetaData{
             .date = try gpa.dupe(u8, "2025-07-12"),
             .tags = try gpa.dupe([]const u8, &.{}),

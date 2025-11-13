@@ -104,6 +104,9 @@ pub fn main() !void {
         log.info("cache took {D} to generate", .{elapsed});
     }
 
+    var update_cache_fut = io.async(updateCache, .{ &cache, io, gpa });
+    defer update_cache_fut.cancel(io) catch {};
+
     var cache_it = cache.entries.iterator();
     while (cache_it.next()) |entry| {
         log.debug("cache contain: {s}", .{entry.key_ptr.*});
@@ -118,27 +121,23 @@ pub fn main() !void {
 fn index(arena: Allocator, req: *std.http.Server.Request, ctx: *Context) !void {
     _ = arena;
     const cache = ctx.cache;
-    const gpa = ctx.gpa;
+    // const gpa = ctx.gpa;
     const io = ctx.io;
-
-    var update_future = io.async(Cache.update, .{ cache, io, gpa, PUBLIC_DIR });
-    defer update_future.cancel(io) catch {};
 
     var log_client_future = io.async(logClient, .{req});
     defer log_client_future.cancel(io);
 
-    try update_future.await(io);
     log_client_future.await(io);
 
     const path = req.head.target;
 
     if (std.mem.eql(u8, path, "/")) {
-        try req.respond(cache.get("index").?.content, .{});
+        try req.respond(cache.get(io, "index").?.content, .{});
     } else if (std.mem.eql(u8, path, "/style.css")) {
         try req.respond(files.STYLE, .{});
     } else if (std.mem.eql(u8, path, "/favicon.ico")) {
         try req.respond(files.STYLE, .{});
-    } else if (cache.get(path)) |file| {
+    } else if (cache.get(io, path)) |file| {
         try req.respond(file.content, .{});
     } else {
         try req.respond(files.NOT_FOUND, .{});
@@ -158,4 +157,11 @@ fn logClient(req: *std.http.Server.Request) void {
 
 test "all" {
     std.testing.refAllDeclsRecursive(@This());
+}
+
+fn updateCache(cache: *Cache, io: Io, gpa: Allocator) !void {
+    while (!io.cancelRequested()) {
+        try cache.update(io, gpa, PUBLIC_DIR);
+        try io.sleep(.fromSeconds(60 * 10), .real);
+    }
 }

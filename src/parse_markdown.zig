@@ -90,6 +90,7 @@ pub fn metadata(gpa: Allocator, markdown: []const u8) !?MetaData {
         defer diag.deinit(gpa);
 
         const meta_data = std.zon.parse.fromSliceAlloc(MetaData, gpa, zon_str_Z, &diag, .{}) catch |err| {
+            log.err("Metadata: {f}", .{diag});
             return err;
         };
         return meta_data;

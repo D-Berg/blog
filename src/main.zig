@@ -10,7 +10,7 @@ const Cache = @import("Cache.zig");
 const files = @import("files.zig");
 const http = @import("http.zig");
 
-const log = std.log.scoped(.server);
+const log = @import("log.zig").scoped(.server);
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 const PUBLIC_DIR = "public";
 

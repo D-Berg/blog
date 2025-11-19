@@ -100,31 +100,33 @@ pub fn addDirectory(
 
     try self.iterateDir(io, gpa, arena, dir, "", &file_paths);
 
-    // TODO: replace dir up top with this when Io.Dir can be iterated
-    const io_dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    defer io_dir.close(io);
+    if (file_paths.items.len > 0) {
+        // TODO: replace dir up top with this when Io.Dir can be iterated
+        const io_dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+        defer io_dir.close(io);
 
-    try self.entries.ensureUnusedCapacity(gpa, @intCast(file_paths.items.len));
+        try self.entries.ensureUnusedCapacity(gpa, @intCast(file_paths.items.len));
 
-    var group: Io.Group = .init;
-    defer group.cancel(io);
+        var group: Io.Group = .init;
+        defer group.cancel(io);
 
-    const queue_buf = try arena.alloc(Entry, file_paths.items.len);
-    var queue: Io.Queue(Entry) = .init(queue_buf);
+        const queue_buf = try arena.alloc(Entry, file_paths.items.len);
+        var queue: Io.Queue(Entry) = .init(queue_buf);
 
-    for (file_paths.items) |file_path| {
-        group.async(io, addFile, .{ io, gpa, &queue, io_dir, file_path });
+        for (file_paths.items) |file_path| {
+            group.async(io, addFile, .{ io, gpa, &queue, io_dir, file_path });
+        }
+
+        while (queue.getOne(io)) |entry| {
+            std.debug.print("{s} finished\n", .{entry.key});
+            self.entries.putAssumeCapacity(entry.key, entry.file);
+            if (self.entries.count() == queue_buf.len) break;
+        } else |err| {
+            return err;
+        }
+
+        group.wait(io);
     }
-
-    while (queue.getOne(io)) |entry| {
-        std.debug.print("{s} finished\n", .{entry.key});
-        self.entries.putAssumeCapacity(entry.key, entry.file);
-        if (self.entries.count() == queue_buf.len) break;
-    } else |err| {
-        return err;
-    }
-
-    group.wait(io);
 
     try self.makeIndex(gpa, arena);
 }
@@ -216,6 +218,8 @@ fn addFileFallable(io: Io, gpa: Allocator, queue: *Io.Queue(Entry), dir: Io.Dir,
 }
 
 fn makeIndex(self: *Cache, gpa: Allocator, arena: Allocator) !void {
+    log.debug("creating index", .{});
+    defer log.debug("finished creating index", .{});
     var articles_entries: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
     var entry_template: Template = .init(ENTRY_TEMPLATE);
 

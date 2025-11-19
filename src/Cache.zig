@@ -9,17 +9,17 @@ const ArrayList = std.ArrayList;
 const Template = @import("Template.zig");
 const log = std.log.scoped(.Cache);
 const git = @import("git.zig");
+const RWLock = @import("RWLock.zig");
 
 const Cache = @This();
 
 const ENTRY_TEMPLATE = @embedFile("web/entry_template.html");
 const INDEX_TEMPLATE = @embedFile("web/index.html");
 
-mutex: std.Io.Mutex,
+rwl: RWLock = .{},
 entries: std.StringHashMapUnmanaged(File),
 
 pub const empty = Cache{
-    .mutex = .{ .state = .unlocked },
     .entries = .empty,
 };
 
@@ -48,18 +48,18 @@ pub fn deinit(self: *Cache, gpa: Allocator) void {
 }
 
 pub fn get(self: *Cache, io: Io, path: []const u8) ?File {
-    self.mutex.lock(io) catch {
+    self.rwl.lockShared(io) catch {
         log.err("Failed to require lock", .{});
         return null;
     };
-    defer self.mutex.unlock(io);
+    defer self.rwl.unlockShared(io);
 
     return self.entries.get(path);
 }
 
 pub fn update(self: *Cache, io: Io, gpa: Allocator, dir: []const u8) !void {
-    try self.mutex.lock(io);
-    defer self.mutex.unlock(io);
+    try self.rwl.lock(io);
+    defer self.rwl.unlock(io);
     var timer: std.time.Timer = try .start();
 
     self.deinit(gpa);

@@ -9,7 +9,7 @@ const arena = ts_arena.allocator();
 
 fn log(
     comptime level: std.log.Level,
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime format: []const u8,
     return_addr: usize,
     args: anytype,
@@ -58,7 +58,7 @@ pub noinline fn info(comptime format: []const u8, args: anytype) void {
     log(.info, default_log_scope, format, @returnAddress(), args);
 }
 
-pub fn scoped(comptime scope: @Type(.enum_literal)) type {
+pub fn scoped(comptime scope: @EnumLiteral()) type {
     return struct {
         /// Log an error message. This log level is intended to be used
         /// when something has gone wrong. This might be recoverable or might

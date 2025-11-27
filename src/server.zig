@@ -12,11 +12,9 @@ const Url = http.Url;
 const Request = http.Request;
 const Response = http.Response;
 
-pub var should_shutdown: bool = false;
-
-const ConnOrShutdown = union(enum) {
-    conn: Io.net.Stream,
-    shutdown: void,
+const Event = union(enum) {
+    connection: Io.net.Stream,
+    should_close,
 };
 
 pub fn Server(comptime Context: type) type {
@@ -42,17 +40,15 @@ pub fn Server(comptime Context: type) type {
         pub fn listen(self: *Self, io: Io, gpa: Allocator, addr: []const u8, port: u16) !void {
             const address = try net.IpAddress.parseIp4(addr, port);
 
-            const n_threads = 4 * (std.Thread.getCpuCount() catch 1);
-            const threads = try gpa.alloc(std.Thread, n_threads);
-            defer gpa.free(threads);
+            const n_workers = 4 * (std.Thread.getCpuCount() catch 1);
 
             const queue_size = 65_546;
 
-            const buffer = try gpa.alloc(ConnOrShutdown, @max(threads.len, queue_size));
+            const buffer = try gpa.alloc(Io.net.Stream, @max(n_workers, queue_size));
             defer gpa.free(buffer);
 
             log.debug("allocated {B}", .{buffer.len * @sizeOf(net.Stream)});
-            var queue: Io.Queue(ConnOrShutdown) = .init(buffer);
+            var work_queue: Io.Queue(Io.net.Stream) = .init(buffer);
 
             var tcp_server = try address.listen(io, .{
                 .mode = .stream,
@@ -62,49 +58,70 @@ pub fn Server(comptime Context: type) type {
             });
             defer tcp_server.deinit(io);
 
-            var spawned: usize = 0;
-            errdefer {
-                // send cancelation request
-                for (0..spawned) |_| queue.putOneUncancelable(io, .shutdown);
-                for (0..spawned) |i| {
-                    threads[i].join();
-                }
-            }
-            for (threads) |*thread| {
-                thread.* = try std.Thread.spawn(.{ .allocator = gpa }, accept, .{ self, io, gpa, &queue });
-                spawned += 1;
+            var group: Io.Group = .init;
+            defer group.cancel(io);
+            for (0..n_workers) |_| {
+                try group.concurrent(io, Worker, .{ self, io, gpa, &work_queue });
             }
 
-            log.info("listening on {f} with {d} threads", .{ address, spawned });
-            while (!should_shutdown) {
-                var conn_fut = io.async(Io.net.Server.accept, .{ &tcp_server, io });
-                defer _ = conn_fut.cancel(io) catch {};
+            var event_queue_buf: [100]Event = undefined;
+            var event_queue: Io.Queue(Event) = .init(&event_queue_buf);
 
-                var timeout_fut = io.async(sleep, .{ io, 100 });
-                defer timeout_fut.cancel(io) catch {};
+            var accept_loop = try io.concurrent(acceptLoop, .{ io, &tcp_server, &event_queue });
+            defer accept_loop.cancel(io) catch {};
 
-                switch (try io.select(.{
-                    .conn_fut = &conn_fut,
-                    .timeout_fut = &timeout_fut,
-                })) {
-                    .conn_fut => |conn| {
-                        queue.putOneUncancelable(io, .{ .conn = try conn });
-                    },
-                    .timeout_fut => {},
-                }
-            }
+            var signal_handler = try io.concurrent(signalHandler, .{ io, &event_queue });
+            defer signal_handler.cancel(io) catch {};
 
-            for (0..threads.len) |_| queue.putOneUncancelable(io, .shutdown);
+            while (event_queue.getOne(io)) |event| switch (event) {
+                .connection => |stream| {
+                    errdefer stream.close(io);
+                    try work_queue.putOne(io, stream);
+                },
+                .should_close => {
+                    log.info("got shutdown request, shutting down", .{});
+                    return;
+                },
+            } else |_| return;
 
-            for (threads) |*thread| {
-                thread.join();
-            }
-            log.info("all threads joined", .{});
+            log.info("all workers joined", .{});
         }
 
-        fn accept(self: *Self, io: Io, gpa: Allocator, queue: *Io.Queue(ConnOrShutdown)) void {
-            defer log.debug("finished accepting", .{});
+        fn acceptLoop(io: Io, io_server: *Io.net.Server, event_queue: *Io.Queue(Event)) !void {
+            while (!io.cancelRequested()) {
+                const stream = try io_server.accept(io);
+                errdefer stream.close(io);
 
+                try event_queue.putOne(io, .{ .connection = stream });
+            }
+        }
+
+        var should_close: std.atomic.Value(bool) = .init(false);
+        var n_reqs: std.atomic.Value(usize) = .init(0);
+        fn shutdown(_: std.posix.SIG) callconv(.c) void {
+            should_close.store(true, .release);
+            if (n_reqs.fetchAdd(1, .acquire) > 1) std.process.exit(1);
+        }
+
+        fn signalHandler(io: Io, event_queue: *Io.Queue(Event)) !void {
+            std.posix.sigaction(std.posix.SIG.INT, &.{
+                .handler = .{ .handler = shutdown },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            }, null);
+            std.posix.sigaction(std.posix.SIG.TERM, &.{
+                .handler = .{ .handler = shutdown },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            }, null);
+
+            while (!should_close.load(.acquire)) {
+                try io.sleep(.fromMilliseconds(10), .real);
+            }
+            try event_queue.putOne(io, .should_close);
+        }
+
+        fn Worker(self: *Self, io: Io, gpa: Allocator, work_queue: *Io.Queue(Io.net.Stream)) void {
             var arena_impl: std.heap.ArenaAllocator = .init(gpa);
             defer arena_impl.deinit();
 
@@ -122,19 +139,8 @@ pub fn Server(comptime Context: type) type {
             };
             defer gpa.free(write_buf);
 
-            while (!should_shutdown) {
-                const maybe_stream = queue.getOne(io) catch |err| {
-                    log.err("Failed to get stream: {t}", .{err});
-                    continue;
-                };
-
-                const stream = switch (maybe_stream) {
-                    .conn => |stream| stream,
-                    .shutdown => {
-                        log.debug("thread got shutdown req", .{});
-                        return;
-                    },
-                };
+            while (!io.cancelRequested()) {
+                const stream = work_queue.getOne(io) catch break;
                 defer stream.close(io);
 
                 var reader = stream.reader(io, read_buf);
@@ -143,10 +149,11 @@ pub fn Server(comptime Context: type) type {
                 var writer = stream.writer(io, write_buf);
                 const out = &writer.interface;
 
-                handleConnection(self, arena, in, out) catch {
-                    if (@errorReturnTrace()) |trace| {
+                handleConnection(self, io, arena, in, out) catch |err| switch (err) {
+                    error.Cancelable => return,
+                    else => if (@errorReturnTrace()) |trace| {
                         std.debug.dumpStackTrace(trace);
-                    }
+                    },
                 };
 
                 if (!arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 })) {
@@ -155,11 +162,11 @@ pub fn Server(comptime Context: type) type {
             }
         }
 
-        fn handleConnection(self: *Self, arena: Allocator, in: *Io.Reader, out: *Io.Writer) !void {
+        fn handleConnection(self: *Self, io: Io, arena: Allocator, in: *Io.Reader, out: *Io.Writer) !void {
             var s = std.http.Server.init(in, out);
 
             var keep_alive: bool = true;
-            while (keep_alive and !should_shutdown) {
+            while (keep_alive and !io.cancelRequested()) {
                 var req = s.receiveHead() catch |err| switch (err) {
                     error.HttpConnectionClosing,
                     error.ReadFailed,
@@ -207,11 +214,6 @@ pub fn Server(comptime Context: type) type {
             try req.respond(not_found, .{ .status = .not_found });
         }
     };
-}
-
-// TODO: remove when https://github.com/ziglang/zig/issues/25900 is resolved
-fn sleep(io: Io, duration: i64) !void {
-    try io.sleep(.fromMilliseconds(duration), .real);
 }
 
 const not_found =

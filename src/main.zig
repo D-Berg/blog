@@ -10,7 +10,7 @@ const Cache = @import("Cache.zig");
 const files = @import("files.zig");
 const http = @import("http.zig");
 
-const log = @import("log.zig").scoped(.server);
+const log = std.log.scoped(.server);
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 const PUBLIC_DIR = "public";
 
@@ -37,25 +37,7 @@ const Context = struct {
 };
 
 var n_reqs: usize = 0;
-
-fn shutdown(_: std.posix.SIG) callconv(.c) void {
-    http.should_shutdown.* = true;
-    n_reqs += 1;
-    if (n_reqs > 1) std.process.exit(1);
-}
-
 pub fn main() !void {
-    std.posix.sigaction(std.posix.SIG.INT, &.{
-        .handler = .{ .handler = shutdown },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    }, null);
-    std.posix.sigaction(std.posix.SIG.TERM, &.{
-        .handler = .{ .handler = shutdown },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    }, null);
-
     log.info("version: {f}", .{build_options.version});
     const gpa, const is_debug = gpa: {
         if (!build_options.use_heap) {
@@ -84,6 +66,8 @@ pub fn main() !void {
     var threaded_io: Io.Threaded = .init(gpa);
     defer threaded_io.deinit();
 
+    threaded_io.setAsyncLimit(.unlimited);
+
     const io = threaded_io.io();
 
     var server: http.Server(Context) = .init(Context{
@@ -104,7 +88,7 @@ pub fn main() !void {
         log.info("cache took {D} to generate", .{elapsed});
     }
 
-    var update_cache_fut = io.async(updateCache, .{ &cache, io, gpa });
+    var update_cache_fut = try io.concurrent(updateCache, .{ &cache, io, gpa });
     defer update_cache_fut.cancel(io) catch {};
 
     var cache_it = cache.entries.iterator();

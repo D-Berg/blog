@@ -21,10 +21,10 @@ pub const std_options: std.Options = .{
     },
 };
 
-const MiB = 1024 * 1024;
+const KiB = 1024;
+const MiB = 1024 * KiB;
 
-// TODO: set build option of size
-var global_buf: [16 * MiB]u8 = undefined;
+var global_buf: [build_options.fba_size * MiB]u8 = undefined;
 var fba_impl: std.heap.FixedBufferAllocator = .init(&global_buf);
 
 const ADDRESS = "0.0.0.0";
@@ -41,7 +41,7 @@ pub fn main() !void {
     log.info("version: {f}", .{build_options.version});
     const gpa, const is_debug = gpa: {
         if (!build_options.use_heap) {
-            log.info("using fixed buffer allocator of {B}", .{global_buf.len});
+            log.info("using fixed buffer allocator of {Bi}", .{global_buf.len});
             break :gpa .{ fba_impl.threadSafeAllocator(), false };
         }
         log.info("using heap allocator", .{});

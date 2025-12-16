@@ -21,10 +21,15 @@ pub fn build(b: *std.Build) !void {
 
     const strip = b.option(bool, "strip", "strip binary of debug info") orelse false;
     const use_heap = b.option(bool, "heap", "use heap allocator") orelse true;
+    const fba_size: usize = b.option(usize, "fba_size", "specify size for fba in MiB") orelse switch (use_heap) {
+        false => 16, // no heap default to 4
+        true => 0, // set to 0 when using heap
+    };
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "use_heap", use_heap);
     build_options.addOption(std.SemanticVersion, "version", sem_ver);
+    build_options.addOption(usize, "fba_size", fba_size);
 
     const mod = makeModule(b, target, optimize, strip);
     const exe = b.addExecutable(.{

@@ -40,17 +40,20 @@ var n_reqs: usize = 0;
 pub fn main() !void {
     log.info("version: {f}", .{build_options.version});
     const gpa, const is_debug = gpa: {
-        if (!build_options.use_heap) {
-            log.info("using fixed buffer allocator of {Bi}", .{global_buf.len});
-            break :gpa .{ fba_impl.threadSafeAllocator(), false };
+        switch (build_options.use_heap) {
+            true => {
+                log.info("using heap allocator", .{});
+                break :gpa switch (builtin.mode) {
+                    .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
+                    .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
+                };
+            },
+            false => {
+                log.info("using fixed buffer allocator with maximum capacity of {Bi}", .{global_buf.len});
+                break :gpa .{ fba_impl.threadSafeAllocator(), false };
+            },
         }
-        log.info("using heap allocator", .{});
-        break :gpa switch (builtin.mode) {
-            .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
-            .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
-        };
     };
-    defer log.info("All resources shut down, goodbye", .{});
     defer if (is_debug) {
         const check = debug_allocator.deinit();
         if (check == .leak) {
@@ -58,6 +61,7 @@ pub fn main() !void {
         } else {
             log.info("no leaks", .{});
         }
+        log.info("All resources shut down, goodbye", .{});
     };
 
     var cache: Cache = .empty;

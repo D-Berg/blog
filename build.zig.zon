@@ -2,7 +2,7 @@
     .name = .blog,
     .version = "0.0.0",
     .fingerprint = 0xc015514302e65a8c,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.16.0-dev.1484+d0ba6642b",
     .dependencies = .{
         .md4c = .{
             .url = "git+https://github.com/mity/md4c.git#481fbfbdf72daab2912380d62bb5f2187d438408",

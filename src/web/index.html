@@ -21,14 +21,20 @@
     </header>
     <main>
         <div class="container">
-            <!-- entry_template.html -->
-            {{entry}}
+            <% table.sort(entries, function(a, b) return a.date > b.date end) %>
+            <%for i, entry in ipairs(entries) do%>
+            <section class="blog-post">
+                <h2><%= entry.title -%></h2>
+                <p class="date"><%= entry.date -%></p>
+                <a href="<%=entry.link -%>">Read more</a>
+            </section>
+            <% end %>
         </div>
     </main>
 
     <footer>
         <div class="container">
-            <p>&copy; 2025 My Blog. All rights reserved.</p>
+            <p>&copy; <%= os.date("%Y") -%> My Blog. All rights reserved.</p>
         </div>
     </footer>
 </body>

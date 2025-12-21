@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const etlua = @embedFile("etlua");
 
 const zalloc = @import("zalloc");
 
@@ -37,7 +38,7 @@ const Context = struct {
 };
 
 var n_reqs: usize = 0;
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     log.info("version: {f}", .{build_options.version});
     const gpa, const is_debug = gpa: {
         switch (build_options.use_heap) {
@@ -64,13 +65,43 @@ pub fn main() !void {
         log.info("All resources shut down, goodbye", .{});
     };
 
+    var lua: zlua.State = .{ .gpa = gpa };
+    try lua.new(0);
+    defer lua.close();
+
+    lua.openLibs();
+
+    _ = lua.getGlobal("package");
+    _ = lua.getField(-1, "preload");
+    const preload = lua.getTop();
+
+    try lua.loadBuffer(etlua, "@etlua.lua");
+    lua.setField(preload, "etlua");
+
+    const load_etlua = std.fmt.comptimePrint(
+        \\global assert, require
+        \\local etlua = require("etlua")
+        \\global IndexTemplate = assert(etlua.compile([[{s}]]))
+        \\global ArticleTemplate = assert(etlua.compile([[{s}]]))
+    , .{
+        @embedFile("web/index.html"),
+        @embedFile("web/article_template.html"),
+    });
+    lua.loadBuffer(load_etlua, "@load_etlua.lua") catch |err| {
+        log.err("{s}\n{s}", .{ lua.toLString(-1), load_etlua });
+        return err;
+    };
+
+    lua.pcall(0, 0, 0) catch |err| {
+        log.err("{s}", .{lua.toLString(-1)});
+        return err;
+    };
+
     var cache: Cache = .empty;
     defer cache.deinit(gpa);
 
-    var threaded_io: Io.Threaded = .init(gpa);
+    var threaded_io: Io.Threaded = .init(gpa, .{ .async_limit = .unlimited, .environ = init.environ });
     defer threaded_io.deinit();
-
-    threaded_io.setAsyncLimit(.unlimited);
 
     const io = threaded_io.io();
 
@@ -86,13 +117,13 @@ pub fn main() !void {
 
     {
         var timer = try std.time.Timer.start();
-        try cache.addDirectory(io, gpa, PUBLIC_DIR);
+        try cache.addDirectory(io, gpa, PUBLIC_DIR, &lua);
 
         const elapsed = timer.read();
         log.info("cache took {D} to generate", .{elapsed});
     }
 
-    var update_cache_fut = try io.concurrent(updateCache, .{ &cache, io, gpa });
+    var update_cache_fut = try io.concurrent(updateCache, .{ &cache, io, gpa, &lua });
     defer update_cache_fut.cancel(io) catch {};
 
     var cache_it = cache.entries.iterator();
@@ -125,9 +156,19 @@ fn index(arena: Allocator, req: *std.http.Server.Request, ctx: *Context) !void {
         try req.respond(files.STYLE, .{});
     } else if (std.mem.eql(u8, path, "/favicon.ico")) {
         try req.respond(files.STYLE, .{});
+    } else if (std.mem.startsWith(u8, path, "/")) {
+        log.debug("path start with '/'", .{});
+        if (cache.get(io, path[1..])) |file| {
+            try req.respond(file.content, .{});
+        } else {
+            log.warn("COULDNT FIND {s}", .{path[1..]});
+            log.warn("404: {s}", .{path});
+            try req.respond(files.NOT_FOUND ++ "jefi", .{});
+        }
     } else if (cache.get(io, path)) |file| {
         try req.respond(file.content, .{});
     } else {
+        log.warn("404: {s}", .{path});
         try req.respond(files.NOT_FOUND, .{});
     }
 }
@@ -144,12 +185,55 @@ fn logClient(req: *std.http.Server.Request) void {
 }
 
 test "all" {
-    std.testing.refAllDeclsRecursive(@This());
+    std.testing.refAllDecls(@This());
 }
 
-fn updateCache(cache: *Cache, io: Io, gpa: Allocator) !void {
+const zlua = @import("zlua");
+test "lua templating" {
+    const gpa = std.testing.allocator;
+    var lua: zlua.State = .{ .gpa = gpa };
+    try lua.new(0);
+    defer lua.close();
+
+    lua.openLibs();
+
+    _ = lua.getGlobal("package");
+    _ = lua.getField(-1, "preload");
+    const preload = lua.getTop();
+
+    try lua.loadBuffer(etlua, "@etlua.lua");
+    lua.setField(preload, "etlua");
+
+    lua.pop(2);
+
+    try lua.loadBuffer(
+        \\local etlua = require("etlua")
+        \\local template = etlua.compile([[
+        \\Hello <%= name %>,
+        \\Here are your items:
+        \\<% for i, item in pairs(items) do %>
+        \\ * <%= item .. " " .. i -%>
+        \\<% end %>
+        \\]])
+        \\return template({
+        \\  name = "leafo",
+        \\  items = { "Shoe", "Reflector", "Scarf" }
+        \\})
+    , "@test.lua");
+
+    var timer = try std.time.Timer.start();
+    lua.pcall(0, 1, 0) catch |err| {
+        std.debug.print("{s}\n", .{lua.toLString(-1)});
+        return err;
+    };
+    std.debug.print("ran lua code in {D}\n", .{timer.lap()});
+
+    std.debug.print("{s}", .{lua.toLString(-1)});
+}
+
+fn updateCache(cache: *Cache, io: Io, gpa: Allocator, lua: *const zlua.State) !void {
     while (true) {
-        try cache.update(io, gpa, PUBLIC_DIR);
+        try cache.update(io, gpa, PUBLIC_DIR, lua);
         try io.sleep(.fromSeconds(60 * 10), .real);
     }
 }

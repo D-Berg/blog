@@ -2,7 +2,6 @@ const std = @import("std");
 const server = @import("server.zig");
 pub const Server = server.Server;
 pub const Router = @import("Router.zig").Router;
-pub const should_shutdown: *bool = &server.should_shutdown;
 
 pub const Method = enum {
     GET,
@@ -87,5 +86,5 @@ test Url {
 }
 
 test "all" {
-    std.testing.refAllDeclsRecursive(@This());
+    std.testing.refAllDecls(@This());
 }

@@ -31,12 +31,11 @@ pub fn build(b: *std.Build) !void {
     build_options.addOption(std.SemanticVersion, "version", sem_ver);
     build_options.addOption(usize, "fba_size", fba_size);
 
-    const mod = makeModule(b, target, optimize, strip);
+    const mod = makeModule(b, target, optimize, strip, build_options);
     const exe = b.addExecutable(.{
         .name = "blog",
         .root_module = mod,
     });
-    mod.addOptions("build_options", build_options);
 
     b.installArtifact(exe);
 
@@ -62,7 +61,7 @@ pub fn build(b: *std.Build) !void {
 
     install_tests.dependOn(&install_tests_exe.step);
 
-    try makeDeployment(b);
+    try makeDeployment(b, build_options);
 }
 
 fn makeModule(
@@ -70,6 +69,7 @@ fn makeModule(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     strip: bool,
+    build_options: *std.Build.Step.Options,
 ) *std.Build.Module {
     const zalloc_dep = b.dependency("zalloc", .{
         .optimize = optimize,
@@ -82,10 +82,23 @@ fn makeModule(
         .optimize = optimize,
         .strip = strip,
         .link_libc = true,
+        .unwind_tables = if (strip) .none else null,
+        .omit_frame_pointer = if (strip) true else null,
+    });
+    exe_mod.addOptions("build_options", build_options);
+
+    const zlua_dep = b.dependency("zlua", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    exe_mod.addImport("zlua", zlua_dep.module("zlua"));
+
+    const etlua = b.dependency("etlua", .{});
+    exe_mod.addAnonymousImport("etlua", .{
+        .root_source_file = etlua.path("etlua.lua"),
     });
 
     const md4c_dep = b.dependency("md4c", .{});
-
     const md4c_h = b.addTranslateC(.{
         .root_source_file = b.path("include/c.h"),
         .target = target,
@@ -124,20 +137,15 @@ fn makeModule(
     return exe_mod;
 }
 
-fn makeDeployment(b: *std.Build) !void {
+fn makeDeployment(b: *std.Build, build_options: *std.Build.Step.Options) !void {
     // TODO: name executable to blog-<git-hash>
     // ans soft link it before restarting systemd
     const deploy = b.step("deploy", "deploy to server");
-    const mod = makeModule(
-        b,
-        b.resolveTargetQuery(.{
-            .os_tag = .linux,
-            .cpu_arch = .x86_64,
-            .abi = .musl,
-        }),
-        .ReleaseFast,
-        true,
-    );
+    const mod = makeModule(b, b.resolveTargetQuery(.{
+        .os_tag = .linux,
+        .cpu_arch = .x86_64,
+        .abi = .musl,
+    }), .ReleaseFast, true, build_options);
 
     const exe = b.addExecutable(.{
         .name = "blog",

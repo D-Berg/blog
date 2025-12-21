@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -24,10 +23,10 @@
   <main>
     <div class="container">
       <article class="blog-post">
-        <h2>{{title}}</h2>
-        <p class="date">{{date}}</p>
+        <h2><%= title -%></h2>
+        <p class="date"><%= date -%></p>
         <div class="content">
-            {{content}}
+            <%- content -%>
         </div>
         <a href="/">← Back to Blog</a>
       </article>
@@ -35,7 +34,7 @@
   </main>
 
   <footer>
-    <p>&copy; 2025 My Blog. All rights reserved.</p>
+      <p>&copy; <%= os.date("%Y") -%> My Blog. All rights reserved.</p>
   </footer>
 </body>
 </html>

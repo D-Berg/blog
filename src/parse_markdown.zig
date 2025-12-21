@@ -1,5 +1,6 @@
 const std = @import("std");
 const md4c = @import("md4c");
+const zlua = @import("zlua");
 const zalloc = @import("zalloc");
 const MetaData = @import("MetaData.zig");
 const Template = @import("Template.zig");
@@ -23,7 +24,7 @@ pub const Articles = struct {
 };
 
 /// Caller is responsible of freeing returned string
-pub fn generateHtml(gpa: Allocator, markdown: []const u8, template_str: []const u8) ![]const u8 {
+pub fn generateHtml(gpa: Allocator, lua: *const zlua.State, markdown: []const u8) ![]const u8 {
     var arena_alloc: std.heap.ArenaAllocator = .init(gpa);
     defer arena_alloc.deinit();
 
@@ -50,13 +51,34 @@ pub fn generateHtml(gpa: Allocator, markdown: []const u8, template_str: []const 
     );
     if (rc != 0) return error.FailedToParseMarkdown;
 
-    var template = Template.init(template_str);
+    switch (lua.getGlobal("ArticleTemplate")) {
+        .function => {},
+        else => |t| {
+            log.err("global articleTemplate is not a function, got {t}", .{t});
+            return error.WrongLuaType;
+        },
+    }
 
-    return try template.insert(gpa, .{
-        .content = content_writer.written(),
-        .title = meta_data.title,
-        .date = meta_data.date,
-    });
+    lua.createTable(0, 3);
+    const etlua_env = lua.getTop();
+
+    _ = lua.pushLString(content_writer.written());
+    lua.setField(etlua_env, "content");
+
+    _ = lua.pushLString(meta_data.title);
+    lua.setField(etlua_env, "title");
+
+    _ = lua.pushLString(meta_data.date);
+    lua.setField(etlua_env, "date");
+
+    lua.pcall(1, 1, 0) catch |err| {
+        log.err("lua: {s}", .{lua.toLString(-1)});
+        return err;
+    };
+
+    const result = gpa.dupe(u8, lua.toLString(-1));
+    lua.pop(1);
+    return result;
 }
 
 pub fn getZON(markdown: []const u8) ?[]const u8 {

@@ -60,6 +60,7 @@ pub fn Server(comptime Context: type) type {
 
             var group: Io.Group = .init;
             defer group.cancel(io);
+
             for (0..n_workers) |_| {
                 try group.concurrent(io, Worker, .{ self, io, gpa, &work_queue });
             }
@@ -121,7 +122,8 @@ pub fn Server(comptime Context: type) type {
             try event_queue.putOne(io, .should_close);
         }
 
-        fn Worker(self: *Self, io: Io, gpa: Allocator, work_queue: *Io.Queue(Io.net.Stream)) void {
+        fn Worker(self: *Self, io: Io, gpa: Allocator, work_queue: *Io.Queue(Io.net.Stream)) Io.Cancelable!void {
+            defer log.debug("worker shutdown", .{});
             var arena_impl: std.heap.ArenaAllocator = .init(gpa);
             defer arena_impl.deinit();
 
@@ -140,7 +142,10 @@ pub fn Server(comptime Context: type) type {
             defer gpa.free(write_buf);
 
             while (true) {
-                const stream = work_queue.getOne(io) catch break;
+                const stream = work_queue.getOne(io) catch |err| switch (err) {
+                    Io.Cancelable.Canceled => |e| return e,
+                    else => break,
+                };
                 defer stream.close(io);
 
                 var reader = stream.reader(io, read_buf);
@@ -150,7 +155,7 @@ pub fn Server(comptime Context: type) type {
                 const out = &writer.interface;
 
                 handleConnection(self, io, arena, in, out) catch |err| switch (err) {
-                    error.Cancelable => return,
+                    Io.Cancelable.Canceled => |e| return e,
                     else => if (@errorReturnTrace()) |trace| {
                         std.debug.dumpStackTrace(trace);
                     },
@@ -168,7 +173,22 @@ pub fn Server(comptime Context: type) type {
             var keep_alive: bool = true;
             while (keep_alive) {
                 try io.checkCancel();
-                var req = s.receiveHead() catch |err| switch (err) {
+                log.debug("waiting to recieve req", .{});
+
+                var req_fut = try io.concurrent(std.http.Server.receiveHead, .{&s});
+                defer if (req_fut.cancel(io)) |_| {} else |_| {};
+
+                var timeout_fut = try io.concurrent(Io.sleep, .{ io, Io.Duration.fromSeconds(5), Io.Clock.real });
+                defer timeout_fut.cancel(io) catch {};
+
+                const req_or_err = switch (try io.select(.{ .req = &req_fut, .timeout = &timeout_fut })) {
+                    .req => |req| req,
+                    .timeout => {
+                        log.info("req timeout", .{});
+                        continue;
+                    },
+                };
+                var req = req_or_err catch |err| switch (err) {
                     error.HttpConnectionClosing,
                     error.ReadFailed,
                     => return,
@@ -178,6 +198,7 @@ pub fn Server(comptime Context: type) type {
                     },
                 };
                 keep_alive = req.head.keep_alive;
+                log.debug("recieved req", .{});
 
                 const defaultRoute: Router(Context).RouteHandler = comptime if (has_ctx)
                     defaultRouteWithCtx

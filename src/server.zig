@@ -44,11 +44,11 @@ pub fn Server(comptime Context: type) type {
 
             const queue_size = 65_546;
 
-            const buffer = try gpa.alloc(Io.net.Stream, @max(n_workers, queue_size));
-            defer gpa.free(buffer);
+            const work_queue_buf = try gpa.alloc(Io.net.Stream, @max(n_workers, queue_size));
+            defer gpa.free(work_queue_buf);
 
-            log.debug("allocated {B}", .{buffer.len * @sizeOf(net.Stream)});
-            var work_queue: Io.Queue(Io.net.Stream) = .init(buffer);
+            log.debug("allocated {B}", .{work_queue_buf.len * @sizeOf(net.Stream)});
+            var work_queue: Io.Queue(Io.net.Stream) = .init(work_queue_buf);
 
             var tcp_server = try address.listen(io, .{
                 .mode = .stream,
@@ -88,7 +88,7 @@ pub fn Server(comptime Context: type) type {
         }
 
         fn acceptLoop(io: Io, io_server: *Io.net.Server, event_queue: *Io.Queue(Event)) !void {
-            while (!io.cancelRequested()) {
+            while (true) {
                 const stream = try io_server.accept(io);
                 errdefer stream.close(io);
 
@@ -139,7 +139,7 @@ pub fn Server(comptime Context: type) type {
             };
             defer gpa.free(write_buf);
 
-            while (!io.cancelRequested()) {
+            while (true) {
                 const stream = work_queue.getOne(io) catch break;
                 defer stream.close(io);
 
@@ -166,7 +166,8 @@ pub fn Server(comptime Context: type) type {
             var s = std.http.Server.init(in, out);
 
             var keep_alive: bool = true;
-            while (keep_alive and !io.cancelRequested()) {
+            while (keep_alive) {
+                try io.checkCancel();
                 var req = s.receiveHead() catch |err| switch (err) {
                     error.HttpConnectionClosing,
                     error.ReadFailed,

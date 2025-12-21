@@ -6,8 +6,8 @@ const Semaphore = @import("Semaphore.zig");
 const RWLock = @This();
 
 state: usize = 0,
-mutex: std.Io.Mutex = .{ .state = .unlocked },
-semaphore: Semaphore = .{},
+mutex: std.Io.Mutex = .init,
+semaphore: Semaphore = .init,
 
 const IS_WRITING: usize = 1;
 const WRITER: usize = 1 << 1;

@@ -148,7 +148,7 @@ test "all" {
 }
 
 fn updateCache(cache: *Cache, io: Io, gpa: Allocator) !void {
-    while (!io.cancelRequested()) {
+    while (true) {
         try cache.update(io, gpa, PUBLIC_DIR);
         try io.sleep(.fromSeconds(60 * 10), .real);
     }

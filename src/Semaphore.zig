@@ -5,10 +5,12 @@ const testing = std.testing;
 
 const Semaphore = @This();
 
-mutex: Io.Mutex = .{ .state = .unlocked },
-cond: Io.Condition = .{},
+mutex: Io.Mutex = .init,
+cond: Io.Condition = .init,
 /// It is OK to initialize this field to any value.
 permits: usize = 0,
+
+pub const init = Semaphore{};
 
 pub fn wait(sem: *Semaphore, io: Io) error{Canceled}!void {
     try sem.mutex.lock(io);

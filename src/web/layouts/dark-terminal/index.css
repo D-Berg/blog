@@ -1,0 +1,54 @@
+body {
+    background: #0d0d0d;
+    color: #00ff41; /* Classic Matrix/Terminal green */
+    font-family: 'Monaco', 'Consolas', 'Courier New', monospace;
+    margin: 0;
+    padding: 40px;
+    line-height: 1.4;
+}
+
+.terminal {
+    max-width: 900px;
+    margin: 0 auto;
+}
+
+.prompt {
+    margin: 20px 0;
+}
+
+.user { color: #ff00ff; }
+.path { color: #00ffff; }
+
+.file-list {
+    margin: 30px 0;
+    border-left: 2px solid #333;
+    padding-left: 20px;
+}
+
+.file-entry {
+    margin-bottom: 10px;
+    display: flex;
+    gap: 20px;
+}
+
+.perms { color: #888; }
+.size { color: #ffcc00; width: 50px; text-align: right; }
+.date { color: #888; }
+
+.filename {
+    color: #00ff41;
+    text-decoration: none;
+}
+
+.filename:hover {
+    background: #00ff41;
+    color: #0d0d0d;
+}
+
+.cursor {
+    animation: blink 1s infinite;
+}
+
+@keyframes blink {
+    50% { opacity: 0; }
+}

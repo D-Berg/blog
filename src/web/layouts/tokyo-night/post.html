@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Metaprogramming with Comptime - Tokyo Night</title>
+    <link rel="stylesheet" href="index.css">
+    <link rel="stylesheet" href="post.css">
+</head>
+<body>
+    <header class="header">
+        <div class="container">
+            <div class="brand">
+                <span class="icon">󱙝</span>
+                <h1>Tokyo<span>Night</span></h1>
+            </div>
+            <nav>
+                <a href="index.html">/home</a>
+                <a href="#">/projects</a>
+                <a href="#">/config</a>
+            </nav>
+        </div>
+    </header>
+
+    <main class="container">
+        <article class="post-content">
+            <header class="post-header">
+                <div class="post-meta">
+                    <span class="date blue">2026.02.07</span>
+                    <span class="tag purple">#zig</span>
+                </div>
+                <h1 class="cyan">Metaprogramming with Comptime</h1>
+                <div class="author-info">
+                    <span class="comment">// Written by Orion</span>
+                </div>
+            </header>
+
+            <section class="body">
+                <p>Zig's <span class="purple">comptime</span> is one of its most defining features. Unlike traditional macros or template systems, comptime allows you to run regular Zig code during compilation.</p>
+                
+                <div class="code-block">
+                    <pre><code><span class="keyword">fn</span> <span class="function">max</span>(comptime T: <span class="type">type</span>, a: T, b: T) T {
+    <span class="keyword">return</span> <span class="keyword">if</span> (a > b) a <span class="keyword">else</span> b;
+}</code></pre>
+                </div>
+
+                <p>This approach eliminates the need for a separate preprocessor or complex generic syntax. If you can write it in Zig, you can probably run it at comptime.</p>
+
+                <h2 class="yellow">The Power of Reflection</h2>
+                <p>Because the compiler is executing your code, it can also provide information about the types it's processing. You can iterate over struct fields, check types, and generate new code based on those properties.</p>
+
+                <blockquote>
+                    "Comptime is not a separate language; it's just Zig, but earlier."
+                </blockquote>
+
+                <p>In the next section, we'll look at how to build a generic JSON parser using these techniques.</p>
+            </section>
+        </article>
+    </main>
+
+    <footer class="footer">
+        <div class="container">
+            <p>status: <span class="green">reading</span> | line: <span class="yellow">42</span></p>
+        </div>
+    </footer>
+</body>
+</html>

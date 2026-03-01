@@ -3,38 +3,38 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>My Blog</title>
+    <title>Daniel Berg</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <header>
+    <header class="header">
         <div class="container">
-            <h1>My Blog</h1>
+            <h1>Daniel <span class="purple">Berg</span></h1>
             <nav>
-                <ul>
-                    <li><a href="#">Home</a></li>
-                    <li><a href="#">About</a></li>
-                    <li><a href="#">Contact</a></li>
-                </ul>
+                <a href="#">/Home</a>
+                <a href="#">/About</a>
+                <a href="#">/Contact</a>
             </nav>
         </div>
     </header>
-    <main>
-        <div class="container">
+    <main class="container">
+        <div class="post-stack">
             <% table.sort(entries, function(a, b) return a.date > b.date end) %>
             <%for i, entry in ipairs(entries) do%>
-            <section class="blog-post">
-                <h2><%= entry.title -%></h2>
-                <p class="date"><%= entry.date -%></p>
-                <a href="<%=entry.link -%>">Read more</a>
-            </section>
+                <article class="post-preview">
+                    <div class="post-meta">
+                        <span class="date blue"><%= entry.date -%></span>
+                    </div>
+                    <h2><a href="<%=entry.link -%>"><%= entry.title -%></a> </h2>
+                    <p><%= entry.content -%></p>
+                </article>
             <% end %>
         </div>
     </main>
 
-    <footer>
+    <footer class="footer">
         <div class="container">
-            <p>&copy; <%= os.date("%Y") -%> My Blog. All rights reserved.</p>
+            <p>&copy;<span class="yellow"><%= os.date("%Y") -%></span> My Blog. All rights reserved.</p>
         </div>
     </footer>
 </body>

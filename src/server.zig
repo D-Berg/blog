@@ -157,7 +157,9 @@ pub fn Server(comptime Context: type) type {
                 handleConnection(self, io, arena, in, out) catch |err| switch (err) {
                     Io.Cancelable.Canceled => |e| return e,
                     else => if (@errorReturnTrace()) |trace| {
-                        std.debug.dumpStackTrace(trace);
+                        // FIX: uncomment when @errorReturnTrace returns std.debug.StackTrace
+                        _ = trace;
+                        // std.debug.dumpStackTrace(trace);
                     },
                 };
 

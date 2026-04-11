@@ -175,13 +175,21 @@ pub fn Server(comptime Context: type) type {
                 try io.checkCancel();
                 log.debug("waiting to recieve req", .{});
 
-                var req_fut = try io.concurrent(std.http.Server.receiveHead, .{&s});
-                defer if (req_fut.cancel(io)) |_| {} else |_| {};
+                const Sel = Io.Select(union(enum) {
+                    req: std.http.Server.ReceiveHeadError!std.http.Server.Request,
+                    timeout: Io.Cancelable!void,
+                });
 
-                var timeout_fut = try io.concurrent(Io.sleep, .{ io, Io.Duration.fromSeconds(5), Io.Clock.real });
-                defer timeout_fut.cancel(io) catch {};
+                var buffer: [2]Sel.Union = undefined;
+                var sel = Sel.init(io, &buffer);
+                defer sel.cancelDiscard();
 
-                const req_or_err = switch (try io.select(.{ .req = &req_fut, .timeout = &timeout_fut })) {
+                try sel.concurrent(.req, std.http.Server.receiveHead, .{&s});
+                try sel.concurrent(.timeout, Io.sleep, .{ io, Io.Duration.fromSeconds(5), Io.Clock.real });
+
+                const winner = try sel.await();
+
+                const req_or_err = switch (winner) {
                     .req => |req| req,
                     .timeout => {
                         log.info("req timeout", .{});

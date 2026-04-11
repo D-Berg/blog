@@ -2,15 +2,15 @@
     .name = .blog,
     .version = "0.0.0",
     .fingerprint = 0xc015514302e65a8c,
-    .minimum_zig_version = "0.16.0-dev.1644+8c5f731af",
+    .minimum_zig_version = "0.16.0-dev.3142+5ccfeb926",
     .dependencies = .{
         .md4c = .{
             .url = "git+https://github.com/mity/md4c.git#481fbfbdf72daab2912380d62bb5f2187d438408",
             .hash = "N-V-__8AAD0qEAAjVPG-X4GKEffx1I1iqI-EsJEGN_Fx24-b",
         },
         .zalloc = .{
-            .url = "git+https://github.com/D-Berg/zalloc?ref=0.1.0#f2af6f16ea76d0f72f7470c8c2cfd8ec91da343d",
-            .hash = "zalloc-0.1.0-1pVeSf0zAAB3dmM_Q_y3JqUFuPvitowePnhuMfkG-Xbz",
+            .url = "git+https://github.com/D-Berg/zalloc#48df35488c0ef75454ed9c8503b891da11a23e95",
+            .hash = "zalloc-0.2.0-1pVeSVU1AAD4Zyel_lFtCbbmD4ofHmFiBsSSlciEG4_9",
         },
         .zlua = .{
             .path = "../zlua",

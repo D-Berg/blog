@@ -63,7 +63,8 @@ pub fn update(
 ) !void {
     try self.rwl.lock(io);
     defer self.rwl.unlock(io);
-    var timer: std.time.Timer = try .start();
+
+    const start = Io.Clock.real.now(io);
 
     self.deinit(gpa);
 
@@ -72,8 +73,8 @@ pub fn update(
     try self.addDirectory(io, gpa, dir, lua);
     std.log.info("cache was updated", .{});
 
-    const elapsed = timer.lap();
-    log.info("cache took {D} to update\n", .{elapsed});
+    const elapsed = Io.Timestamp.untilNow(start, io, .real);
+    log.info("cache took {f} to update\n", .{elapsed});
 }
 
 const OPEN_DIR_OPTS = std.fs.Dir.OpenDirOptions{ .iterate = true };

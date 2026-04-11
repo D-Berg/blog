@@ -114,13 +114,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // set allocator for c libs
     zalloc.allocator = gpa;
+    zalloc.io = io;
 
     {
-        var timer = try std.time.Timer.start();
+        const start = Io.Clock.real.now(io);
         try cache.addDirectory(io, gpa, PUBLIC_DIR, &lua);
 
-        const elapsed = timer.read();
-        log.info("cache took {D} to generate", .{elapsed});
+        const elapsed = std.Io.Timestamp.durationTo(start, Io.Clock.real.now(io));
+        log.info("cache took {f} to generate", .{elapsed});
     }
 
     var update_cache_fut = try io.concurrent(updateCache, .{ &cache, io, gpa, &lua });

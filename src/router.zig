@@ -66,7 +66,7 @@ pub fn Router(comptime Context: type) type {
             assert(path[0] == '/');
 
             // create root node
-            var gop = try self.nodes.getOrPut(gpa, .root);
+            const gop = try self.nodes.getOrPut(gpa, .root);
             if (!gop.found_existing) {
                 gop.value_ptr.* = Node{
                     .kind = .static,

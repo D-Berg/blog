@@ -194,6 +194,10 @@ fn makeIndex(self: *Cache, gpa: Allocator, lua: *const zlua.State) !void {
     }
     lua.setField(etlua_env, "entries");
 
+    // enables eventSource script in debug mode
+    lua.pushBoolean(builtin.mode == .Debug);
+    lua.setField(etlua_env, "is_debug");
+
     lua.pcall(1, 1, 0) catch |err| {
         log.err("lua: {s}", .{lua.toLString(-1)});
         return err;

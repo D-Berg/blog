@@ -5,6 +5,17 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Daniel Berg</title>
     <link rel="stylesheet" href="style.css">
+    <%if is_debug then%>
+    <script>
+        const ev = new EventSource("/events");
+        ev.addEventListener("message", (event) => {
+            console.log("message:", event.data);
+            if (event.data === "reload") {
+                window.location.reload()
+            }
+        });
+    </script>
+    <%end%>
 </head>
 <body>
     <header class="header">

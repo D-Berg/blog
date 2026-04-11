@@ -157,6 +157,21 @@ fn index(arena: Allocator, req: *std.http.Server.Request, ctx: *Context) !void {
         try req.respond(files.STYLE, .{});
     } else if (std.mem.eql(u8, path, "/favicon.ico")) {
         try req.respond(files.STYLE, .{});
+    } else if (std.mem.eql(u8, path, "/events")) {
+        log.info("EVEEEEEENT", .{});
+        if (builtin.mode == .Debug) {
+            try req.respond(
+                \\data: reload
+                \\
+                \\
+            , .{
+                .extra_headers = &.{
+                    .{ .name = "Content-Type", .value = "text/event-stream" },
+                },
+                .status = .ok,
+                .keep_alive = true,
+            });
+        } else try req.respond(files.NOT_FOUND, .{});
     } else if (std.mem.startsWith(u8, path, "/")) {
         log.debug("path start with '/'", .{});
         if (cache.get(io, path[1..])) |file| {

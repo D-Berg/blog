@@ -9,8 +9,6 @@ const Router = http.Router;
 const assert = std.debug.assert;
 const Method = http.Method;
 const Url = http.Url;
-const Request = http.Request;
-const Response = http.Response;
 
 const Event = union(enum) {
     connection: Io.net.Stream,
@@ -198,7 +196,7 @@ pub fn Server(comptime Context: type) type {
                         continue;
                     },
                 };
-                var req = req_or_err catch |err| switch (err) {
+                const req = req_or_err catch |err| switch (err) {
                     error.HttpConnectionClosing,
                     error.ReadFailed,
                     => return,
@@ -216,34 +214,44 @@ pub fn Server(comptime Context: type) type {
                     defaultRouteWithoutCtx;
 
                 var params: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-                const route_handler = if (try self.router.findHandler(
+                var request: http.Request = .{ .http_req = req, .arena = arena, .params = &params };
+                if (try self.router.findHandler(
                     arena,
                     req.head.target,
                     req.head.method,
                     &params,
-                )) |handler|
-                    handler
-                else
-                    defaultRoute;
-
-                if (comptime has_ctx) {
-                    try route_handler(arena, &req, &self.ctx);
+                )) |handler| {
+                    log.debug("found handler for {s}", .{req.head.target});
+                    var params_it = params.iterator();
+                    while (params_it.next()) |entry| {
+                        log.debug("key = {s}, value = {s}", .{ entry.key_ptr.*, entry.value_ptr.* });
+                    }
+                    if (comptime has_ctx) {
+                        try handler(&request, &self.ctx);
+                    } else {
+                        try handler(&request);
+                    }
                 } else {
-                    try route_handler(arena, &req);
+                    log.debug("using defaultroute for {s}", .{req.head.target});
+                    if (comptime has_ctx) {
+                        try defaultRoute(&request, &self.ctx);
+                    } else {
+                        try defaultRoute(&request);
+                    }
                 }
             }
         }
 
-        fn defaultRouteWithCtx(_: Allocator, req: *std.http.Server.Request, _: *Context) !void {
+        fn defaultRouteWithCtx(req: *http.Request, _: *Context) !void {
             try commonRoute(req);
         }
 
-        fn defaultRouteWithoutCtx(_: Allocator, req: *std.http.Server.Request) !void {
+        fn defaultRouteWithoutCtx(req: *http.Request) !void {
             try commonRoute(req);
         }
 
-        fn commonRoute(req: *std.http.Server.Request) !void {
-            try req.respond(not_found, .{ .status = .not_found });
+        fn commonRoute(req: *http.Request) !void {
+            try req.http_req.respond(not_found, .{ .status = .not_found });
         }
     };
 }

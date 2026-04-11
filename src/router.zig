@@ -5,6 +5,9 @@ const http = @import("http.zig");
 
 const Method = std.http.Method;
 const assert = std.debug.assert;
+const log = std.log.scoped(.router);
+
+pub const Params = std.StringArrayHashMapUnmanaged([]const u8);
 
 pub fn Router(comptime Context: type) type {
     return struct {
@@ -38,11 +41,9 @@ pub fn Router(comptime Context: type) type {
         node_idx: NodeId = .root,
 
         pub const RouteHandler = if (Context == void) *const fn (
-            arena: Allocator,
-            *std.http.Server.Request,
+            *http.Request,
         ) anyerror!void else *const fn (
-            arena: Allocator,
-            *std.http.Server.Request,
+            *http.Request,
             ctx: *Context,
         ) anyerror!void;
 
@@ -123,15 +124,22 @@ pub fn Router(comptime Context: type) type {
             gpa: Allocator,
             path: []const u8,
             method: Method,
-            params: *std.StringArrayHashMapUnmanaged([]const u8),
+            params: *Params,
         ) !?RouteHandler {
             var node: NodeId = .root;
-            var parts = std.mem.splitSequence(u8, path, "/");
+            var parts = std.mem.tokenizeSequence(u8, path, "/");
 
+            log.debug("finding handler for '{s}'", .{path});
             outer: while (parts.next()) |segment| {
+                log.debug("segment = '{s}'", .{segment});
                 var matched = false;
-                for (self.nodes.get(node).?.children.items) |child_idx| {
+                const children = self.nodes.get(node).?.children.items;
+                log.debug("children_len = {d}", .{children.len});
+
+                for (children) |child_idx| {
                     const child = self.nodes.get(child_idx).?;
+                    log.debug("child segment = {s}", .{child.segment});
+                    log.debug("children kind = {t}", .{child.kind});
                     switch (child.kind) {
                         .static => if (std.mem.eql(u8, child.segment, segment)) {
                             node = child_idx;
@@ -144,14 +152,16 @@ pub fn Router(comptime Context: type) type {
                         },
                         .wildcard => {
                             // join rest of path
-                            // var rest = std.ArrayList(u8).init(allocator);
-                            // try rest.appendSlice(segment);
-                            // while (parts.next()) |more| {
-                            //     try rest.append('/');
-                            //     try rest.appendSlice(more);
-                            // }
-                            // const restStr = try rest.toOwnedSlice();
-                            // try params.put(child.name, restStr);
+                            var rest: std.ArrayList(u8) = .empty;
+                            errdefer rest.deinit(gpa);
+
+                            try rest.appendSlice(gpa, segment);
+                            while (parts.next()) |more| {
+                                try rest.append(gpa, '/');
+                                try rest.appendSlice(gpa, more);
+                            }
+                            const restStr = try rest.toOwnedSlice(gpa);
+                            try params.put(gpa, child.segment, restStr);
                             node = child_idx;
                             matched = true;
                             break :outer;
@@ -159,6 +169,7 @@ pub fn Router(comptime Context: type) type {
                     }
                 }
                 if (!matched) {
+                    log.debug("could not find match", .{});
                     return null;
                 }
             }
@@ -167,6 +178,7 @@ pub fn Router(comptime Context: type) type {
                 return route;
             }
 
+            log.debug("found path but wrong method", .{});
             return null; // path exists but wrong method → 405 Method Not Allowed
         }
     };

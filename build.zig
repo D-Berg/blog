@@ -87,6 +87,18 @@ fn makeModule(
     });
     exe_mod.addOptions("build_options", build_options);
 
+    if (target.result.os.tag == .macos) {
+        const core_services = b.addTranslateC(.{
+            .link_libc = true,
+            .optimize = optimize,
+            .target = target,
+            .root_source_file = b.path("include/fsevent.h"),
+        });
+        exe_mod.addImport("coreservices", core_services.createModule());
+        exe_mod.linkFramework("coreservices", .{ .needed = true });
+        exe_mod.linkFramework("corefoundation", .{ .needed = true });
+    }
+
     const zlua_dep = b.dependency("zlua", .{
         .target = target,
         .optimize = optimize,

@@ -37,32 +37,15 @@ const Context = struct {
 };
 
 var n_reqs: usize = 0;
-pub fn main(init: std.process.Init.Minimal) !void {
+pub fn main(init: std.process.Init) !void {
     log.info("version: {f}", .{build_options.version});
-    const gpa, const is_debug = gpa: {
-        switch (build_options.use_heap) {
-            true => {
-                log.info("using heap allocator", .{});
-                break :gpa switch (builtin.mode) {
-                    .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
-                    .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
-                };
-            },
-            false => {
-                log.info("using fixed buffer allocator with maximum capacity of {Bi}", .{global_buf.len});
-                break :gpa .{ fba_impl.threadSafeAllocator(), false };
-            },
-        }
-    };
-    defer if (is_debug) {
-        const check = debug_allocator.deinit();
-        if (check == .leak) {
-            log.err("leaked memory", .{});
-        } else {
-            log.info("no leaks", .{});
-        }
+    defer if (builtin.mode == .Debug) {
         log.info("All resources shut down, goodbye", .{});
     };
+
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const gpa = init.gpa;
 
     var lua: zlua.State = .{ .gpa = gpa };
     try lua.new(0);
@@ -77,14 +60,29 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try lua.loadBuffer(etlua, "@etlua.lua");
     lua.setField(preload, "etlua");
 
-    const load_etlua = std.fmt.comptimePrint(
+    const index_template = try std.Io.Dir.readFileAlloc(
+        .cwd(),
+        io,
+        "templates/index.html",
+        arena,
+        .unlimited,
+    );
+    const article_template = try std.Io.Dir.readFileAlloc(
+        .cwd(),
+        io,
+        "templates/article_template.html",
+        arena,
+        .unlimited,
+    );
+
+    const load_etlua = try std.fmt.allocPrint(arena,
         \\global assert, require
         \\local etlua = require("etlua")
         \\global IndexTemplate = assert(etlua.compile([[{s}]]))
         \\global ArticleTemplate = assert(etlua.compile([[{s}]]))
     , .{
-        @embedFile("web/index.html"),
-        @embedFile("web/article_template.html"),
+        index_template,
+        article_template,
     });
     lua.loadBuffer(load_etlua, "@load_etlua.lua") catch |err| {
         log.err("{s}\n{s}", .{ lua.toLString(-1), load_etlua });
@@ -98,11 +96,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var cache: Cache = .empty;
     defer cache.deinit(gpa);
-
-    var threaded_io: Io.Threaded = .init(gpa, .{ .async_limit = .unlimited, .environ = init.environ });
-    defer threaded_io.deinit();
-
-    const io = threaded_io.io();
 
     var server: http.Server(Context) = .init(Context{
         .cache = &cache,
@@ -131,61 +124,67 @@ pub fn main(init: std.process.Init.Minimal) !void {
         log.debug("cache contain: {s}", .{entry.key_ptr.*});
     }
 
-    try server.router.get(gpa, "/*", index);
+    try server.router.get(gpa, "/", indexHandler);
+    try server.router.get(gpa, "/style.css", indexHandler);
+    try server.router.get(gpa, "/favicon.ico", indexHandler);
+
+    try server.router.get(gpa, "/article/:id", articleHandler);
+    if (builtin.mode == .Debug) {
+        try server.router.get(gpa, "/events", eventHandler);
+    }
 
     // Starts the server, this is blocking.
     try server.listen(io, gpa, ADDRESS, PORT);
 }
 
-fn index(arena: Allocator, req: *std.http.Server.Request, ctx: *Context) !void {
-    _ = arena;
+fn indexHandler(req: *http.Request, ctx: *Context) !void {
     const cache = ctx.cache;
     // const gpa = ctx.gpa;
     const io = ctx.io;
 
-    var log_client_future = io.async(logClient, .{req});
+    var log_client_future = io.async(logClient, .{&req.http_req});
     defer log_client_future.cancel(io);
 
-    log_client_future.await(io);
-
-    const path = req.head.target;
+    const path = req.http_req.head.target;
 
     if (std.mem.eql(u8, path, "/")) {
-        try req.respond(cache.get(io, "index").?.content, .{});
+        try req.http_req.respond(cache.get(io, "index").?.content, .{});
     } else if (std.mem.eql(u8, path, "/style.css")) {
-        try req.respond(files.STYLE, .{});
+        try req.http_req.respond("", .{});
     } else if (std.mem.eql(u8, path, "/favicon.ico")) {
-        try req.respond(files.STYLE, .{});
-    } else if (std.mem.eql(u8, path, "/events")) {
-        log.info("EVEEEEEENT", .{});
-        if (builtin.mode == .Debug) {
-            try req.respond(
-                \\data: reload
-                \\
-                \\
-            , .{
-                .extra_headers = &.{
-                    .{ .name = "Content-Type", .value = "text/event-stream" },
-                },
-                .status = .ok,
-                .keep_alive = true,
-            });
-        } else try req.respond(files.NOT_FOUND, .{});
-    } else if (std.mem.startsWith(u8, path, "/")) {
-        log.debug("path start with '/'", .{});
-        if (cache.get(io, path[1..])) |file| {
-            try req.respond(file.content, .{});
-        } else {
-            log.warn("COULDNT FIND {s}", .{path[1..]});
-            log.warn("404: {s}", .{path});
-            try req.respond(files.NOT_FOUND ++ "jefi", .{});
-        }
+        try req.http_req.respond("", .{});
     } else if (cache.get(io, path)) |file| {
-        try req.respond(file.content, .{});
+        try req.http_req.respond(file.content, .{});
     } else {
         log.warn("404: {s}", .{path});
-        try req.respond(files.NOT_FOUND, .{});
+        // try req.respond(files.NOT_FOUND, .{});
     }
+
+    log_client_future.await(io);
+}
+
+fn articleHandler(req: *http.Request, ctx: *Context) !void {
+    _ = req;
+    _ = ctx;
+    log.debug("article handler", .{});
+}
+
+fn eventHandler(req: *http.Request, ctx: *Context) !void {
+    _ = ctx;
+    _ = req;
+
+    // log.info("EVEEEEEENT", .{});
+    // try req.respond(
+    //     \\data: reload
+    //     \\
+    //     \\
+    // , .{
+    //     .extra_headers = &.{
+    //         .{ .name = "Content-Type", .value = "text/event-stream" },
+    //     },
+    //     .status = .ok,
+    //     .keep_alive = true,
+    // });
 }
 
 /// Logs the client ip and port forwarded by caddy

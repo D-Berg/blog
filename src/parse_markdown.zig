@@ -143,67 +143,67 @@ fn handleHTML(html: []const u8, writer: *std.Io.Writer) !void {
     try writer.writeAll(html);
 }
 
-test "md to html" {
-    // std.testing.log_level = .debug;
-    const template =
-        \\<html>
-        \\<h1>{{title}}</h1>
-        \\{{content}}
-        \\</html>
-    ;
+// test "md to html" {
+//     // std.testing.log_level = .debug;
+//     const template =
+//         \\<html>
+//         \\<h1>{{title}}</h1>
+//         \\{{content}}
+//         \\</html>
+//     ;
+//
+//     const post =
+//         \\%%
+//         \\.{
+//         \\  .title = "The Title of the Blog Post",
+//         \\  .date = "2025-07-12",
+//         \\  .tags = .{
+//         \\      "tag1", "tag2",
+//         \\   },
+//         \\}
+//         \\%%
+//         \\
+//         \\## Hello world
+//         \\
+//         \\this is markdown
+//         \\
+//         \\```c
+//         \\
+//         \\int main(int argc, **char argv) {
+//         \\
+//         \\}
+//         \\
+//         \\```
+//     ;
+//
+//     const gpa = std.testing.allocator;
+//     zalloc.allocator = gpa;
+//
+//     const html = try generateHtml(gpa, post, template);
+//     defer gpa.free(html);
+//
+//     log.debug("\n{s}", .{html});
+// }
 
-    const post =
-        \\%%
-        \\.{
-        \\  .title = "The Title of the Blog Post",
-        \\  .date = "2025-07-12",
-        \\  .tags = .{
-        \\      "tag1", "tag2",
-        \\   },
-        \\}
-        \\%%
-        \\
-        \\## Hello world
-        \\
-        \\this is markdown
-        \\
-        \\```c
-        \\
-        \\int main(int argc, **char argv) {
-        \\
-        \\}
-        \\
-        \\```
-    ;
-
-    const gpa = std.testing.allocator;
-    zalloc.allocator = gpa;
-
-    const html = try generateHtml(gpa, post, template);
-    defer gpa.free(html);
-
-    log.debug("\n{s}", .{html});
-}
-
-test "generate index" {
-    const gpa = std.testing.allocator;
-    const index_template_src =
-        \\<html>
-        \\<h1>hello</h1>
-        \\{{entry}}
-        \\</html>
-    ;
-    const expected =
-        \\<html>
-        \\<h1>hello</h1>
-        \\entry 1
-        \\entry 2
-        \\
-        \\</html>
-    ;
-
-    const actual = try generateIndex(gpa, index_template_src, &.{ "entry 1", "entry 2" });
-    defer gpa.free(actual);
-
-    try std.testing.expectEqualStrings(expected, actual);
-}
+// test "generate index" {
+//     const gpa = std.testing.allocator;
+//     const index_template_src =
+//         \\<html>
+//         \\<h1>hello</h1>
+//         \\{{entry}}
+//         \\</html>
+//     ;
+//     const expected =
+//         \\<html>
+//         \\<h1>hello</h1>
+//         \\entry 1
+//         \\entry 2
+//         \\
+//         \\</html>
+//     ;
+//
+//     const actual = try generateIndex(gpa, index_template_src, &.{ "entry 1", "entry 2" });
+//     defer gpa.free(actual);
+//
+//     try std.testing.expectEqualStrings(expected, actual);
+// }

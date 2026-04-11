@@ -220,16 +220,23 @@ test "lua templating" {
         \\  name = "leafo",
         \\  items = { "Shoe", "Reflector", "Scarf" }
         \\})
+        \\
     , "@test.lua");
 
-    var timer = try std.time.Timer.start();
     lua.pcall(0, 1, 0) catch |err| {
         std.debug.print("{s}\n", .{lua.toLString(-1)});
         return err;
     };
-    std.debug.print("ran lua code in {D}\n", .{timer.lap()});
 
-    std.debug.print("{s}", .{lua.toLString(-1)});
+    try std.testing.expectEqualStrings(
+        \\Hello leafo,
+        \\Here are your items:
+        \\
+        \\ * Shoe 1
+        \\ * Reflector 2
+        \\ * Scarf 3
+        \\
+    , lua.toLString(-1));
 }
 
 fn updateCache(cache: *Cache, io: Io, gpa: Allocator, lua: *const zlua.State) !void {

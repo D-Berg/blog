@@ -2,7 +2,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const parse_markdown = @import("parse_markdown.zig");
-const files = @import("files.zig");
 const builtin = @import("builtin");
 const MetaData = @import("MetaData.zig");
 const ArrayList = std.ArrayList;

@@ -8,7 +8,6 @@ const etlua = @embedFile("etlua");
 const zalloc = @import("zalloc");
 
 const Cache = @import("Cache.zig");
-const files = @import("files.zig");
 const http = @import("http.zig");
 
 const log = std.log.scoped(.server);

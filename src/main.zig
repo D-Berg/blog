@@ -191,6 +191,7 @@ fn eventHandler(req: *http.Request, ctx: *Context) !void {
 fn logClient(req: *std.http.Server.Request) void {
     var h_it = req.iterateHeaders();
     while (h_it.next()) |header| {
+        // get the ip origin with caddy
         if (std.mem.eql(u8, "x-forwarded-for", header.name)) {
             const caddy_origin = header.value;
             log.info("requested from: {s}", .{caddy_origin});

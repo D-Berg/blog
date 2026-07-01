@@ -12,12 +12,14 @@ pub fn build(b: *std.Build) !void {
 
     var sem_ver = try std.SemanticVersion.parse(manifest.version);
 
-    const git_hash = b.run(&.{ "git", "rev-parse", "--short", "HEAD" });
-    if (std.mem.findScalar(u8, git_hash, '\n')) |idx| {
-        sem_ver.build = git_hash[0..idx];
-    } else {
-        sem_ver.build = git_hash;
-    }
+    var code: u8 = 0;
+    if (b.runAllowFail(&.{ "git", "rev-parse", "--short", "HEAD" }, &code, .ignore)) |git_hash| {
+        if (std.mem.findScalar(u8, git_hash, '\n')) |idx| {
+            sem_ver.build = git_hash[0..idx];
+        } else {
+            sem_ver.build = git_hash;
+        }
+    } else |_| {}
 
     const strip = b.option(bool, "strip", "strip binary of debug info") orelse false;
     const use_heap = b.option(bool, "heap", "use heap allocator") orelse true;

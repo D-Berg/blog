@@ -1,18 +1,17 @@
 local twig = require("twig")
 
-twig.route("/", "GET", function()
-    print("ROOOT GOT CALLED")
-    return "<html><h1><body>hello from root</h1></body></html>"
+twig.static("/", "static")
+
+twig.get("/", function()
+    return twig.render("templates/index.lsx", {
+        entries = {},
+        is_debug = false
+    })
 end)
 
 
 twig.get("/article/:name", function(self)
-    print("article GOT CALLED")
-    return twig.render("templats/hello.lsx", {
+    return twig.render("templates/article.lsx", {
         name = self.params.name
     })
 end)
---
--- twig.route("/article/:name", function(self)
---     return "article_name:" .. self.params.name
--- end)

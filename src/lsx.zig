@@ -1,10 +1,27 @@
-//! Parses .lsx files into .lua files.
-//! the lsx html is translated into a lua table
-//! the table is then converted into html string
-//! All credit of this goes to https://bvisness.me/luax/.
-//!
+// Public module surface for the LSX library.
 
-/// Takes a .lsx source and transpiles it to lua.
-/// All html is converted to a lua table which is then to be
-/// rendered to html by bhp.render
-pub fn transpile(lsx_src: []const u8) []const u8 {}
+pub const transpile = @import("lsx/transpile.zig");
+pub const render = @import("lsx/render.zig");
+pub const http = @import("lsx/http.zig");
+
+// Convenience re-exports for callers that do not need the submodule namespace.
+pub const Transpiler = transpile.Transpiler;
+pub const TranspileError = transpile.TranspileError;
+pub const transpileLSX = transpile.transpileLSX;
+pub const safeName = transpile.safeName;
+
+pub const Node = render.Node;
+pub const Attribute = render.Attribute;
+pub const renderNode = render.renderNode;
+
+pub const detectContentType = http.detectContentType;
+pub const resolvePath = http.resolvePath;
+pub const resolveFile = http.resolveFile;
+
+// This empty-looking test is intentional. Referencing submodules here ensures
+// `zig build test` type-checks every imported file and runs their nested tests.
+test {
+    _ = transpile;
+    _ = render;
+    _ = http;
+}

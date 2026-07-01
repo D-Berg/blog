@@ -45,6 +45,7 @@ pub const Router = struct {
     pub fn deinit(self: *Self, gpa: Allocator) void {
         for (self.nodes.values()) |*node| {
             node.children.deinit(gpa);
+            if (node.segment.len != 0) gpa.free(node.segment);
         }
         self.nodes.deinit(gpa);
     }
@@ -100,7 +101,7 @@ pub const Router = struct {
                 try self.nodes.ensureUnusedCapacity(gpa, 1);
 
                 self.nodes.putAssumeCapacity(self.node_idx, Node{
-                    .segment = name,
+                    .segment = try gpa.dupe(u8, name),
                     .kind = kind,
                 });
                 self.nodes.getPtr(node).?.children.appendAssumeCapacity(self.node_idx);
@@ -177,3 +178,22 @@ pub const Router = struct {
         return null; // path exists but wrong method → 405 Method Not Allowed
     }
 };
+
+test "route segments outlive the route path" {
+    var router: Router = .empty;
+    defer router.deinit(std.testing.allocator);
+
+    var route = [_]u8{ '/', '*', 'p', 'a', 't', 'h' };
+    try router.addRoute(std.testing.allocator, &route, 1, .GET);
+    @memset(&route, 'x');
+
+    var params: Params = .empty;
+    defer {
+        for (params.values()) |value| std.testing.allocator.free(value);
+        params.deinit(std.testing.allocator);
+    }
+
+    const handler = try router.findHandler(std.testing.allocator, "/style.css", .GET, &params);
+    try std.testing.expectEqual(@as(?Router.RouteHandler, 1), handler);
+    try std.testing.expectEqualStrings("style.css", params.get("path").?);
+}

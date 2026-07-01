@@ -1,0 +1,38 @@
+local props = ...
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{ props.title or props.name }</title>
+    <link rel="stylesheet" href="../style.css" />
+</head>
+<body>
+    <header>
+        <div class="container">
+            <h1>My Blog</h1>
+            <nav>
+                <ul>
+                    <li><a href="/">Home</a></li>
+                    <li><a href="/about">About</a></li>
+                    <li><a href="/contact">Contact</a></li>
+                </ul>
+            </nav>
+        </div>
+    </header>
+    <main>
+        <div class="container">
+            <article class="blog-post">
+                <h2>{ props.title or props.name }</h2>
+                <p class="date">{ props.date or "" }</p>
+                <div class="content">{ props.content or "" }</div>
+                <a href="/">&lt;- Back to Blog</a>
+            </article>
+        </div>
+    </main>
+    <footer>
+        <p>&copy; { os.date("%Y") } My Blog. All rights reserved.</p>
+    </footer>
+</body>
+</html>
+</>

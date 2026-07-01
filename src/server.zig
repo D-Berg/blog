@@ -19,18 +19,23 @@ const Event = union(enum) {
     should_close,
 };
 
+const Config = struct {
+    addr: []const u8,
+    port: u16,
+};
+
 // blocks
 pub fn listen(
     io: Io,
     gpa: Allocator,
     arena: Allocator,
-    addr: []const u8,
-    port: u16,
     path: []const u8,
 ) !void {
+    const main_lua_path = try std.fs.path.joinZ(arena, &.{ path, "main.lua" });
+
     const main_lua = Io.Dir.cwd().readFileAlloc(
         io,
-        try std.fs.path.join(arena, &.{ path, "main.lua" }),
+        main_lua_path,
         arena,
         .limited(4 * 1024 * 1024),
     ) catch |err| {
@@ -38,7 +43,60 @@ pub fn listen(
         return err;
     };
 
-    const address = try net.IpAddress.parseIp4(addr, port);
+    var config: Config = .{ .addr = "localhost", .port = 8000 };
+
+    // preload and compile main.lua to error fast
+    var main_lua_compiled_writer: std.Io.Writer.Allocating = .init(arena);
+    {
+        var lua: zlua.State = .{ .gpa = gpa };
+        try lua.new(0);
+        defer lua.close();
+
+        lua.loadFile(io, main_lua_path) catch |err| {
+            log.err("{t}: {s}", .{ err, lua.toLString(-1) });
+            return err;
+        };
+        try lua.dump(&main_lua_compiled_writer.writer, false);
+        lua.pop(1); // pop main.lua
+
+        lua.doFile(io, try std.fs.path.joinZ(arena, &.{ path, "config.lua" })) catch |err| {
+            log.debug("missing or malformed config.lua, {t}: {s}", .{ err, lua.toLString(-1) });
+        };
+
+        const lua_config = lua.getTop();
+        switch (lua.getField(lua_config, "address")) {
+            .string => {
+                config.addr = try arena.dupe(u8, lua.toLString(-1));
+            },
+            else => |kind| {
+                log.warn("Invalid address type of {t}, expected string", .{kind});
+            },
+        }
+        lua.pop(1);
+
+        switch (lua.getField(lua_config, "port")) {
+            .number => {
+                const num = lua.toInteger(-1);
+                if (num <= std.math.maxInt(u16)) {
+                    config.port = @intCast(num);
+                } else {
+                    log.warn("port number of {d} is too big, using default port of {d}", .{ num, config.port });
+                }
+            },
+            .string => {
+                const str = lua.toLString(-1);
+                if (std.fmt.parseInt(@TypeOf(config.port), str, 0)) |port| {
+                    config.port = port;
+                } else |err| {
+                    log.warn("Failed to parse port {s}, {t}", .{ str, err });
+                }
+            },
+            else => |kind| log.warn("Invalid port type of {t}, expected string or number", .{kind}),
+        }
+        lua.pop(1);
+    }
+
+    const address = try net.IpAddress.parseIp4(config.addr, config.port);
 
     const n_workers = 4 * (std.Thread.getCpuCount() catch 1);
 
@@ -58,11 +116,20 @@ pub fn listen(
     });
     defer tcp_server.deinit(io);
 
+    log.info("listening on {f}", .{address});
+
     var group: Io.Group = .init;
     defer group.cancel(io);
 
     for (0..n_workers) |_| {
-        try group.concurrent(io, Worker, .{ io, gpa, &work_queue, path, main_lua });
+        try group.concurrent(io, Worker, .{
+            io,
+            gpa,
+            &work_queue,
+            path,
+            main_lua,
+            main_lua_compiled_writer.written(),
+        });
     }
 
     var event_queue_buf: [100]Event = undefined;
@@ -128,9 +195,29 @@ fn Worker(
     work_queue: *Io.Queue(Io.net.Stream),
     path: []const u8,
     lua_script: []const u8,
+    lua_script_compiled: []const u8,
 ) Io.Cancelable!void {
     defer log.debug("worker shutdown", .{});
+    workerInner(io, gpa, work_queue, path, lua_script, lua_script_compiled) catch |err| {
+        switch (err) {
+            Io.Cancelable.Canceled => {},
+            else => {
+                log.err("Worker failed with error {t}", .{err});
+                std.debug.dumpCurrentStackTrace(.{});
+            },
+        }
+        return Io.Cancelable.Canceled;
+    };
+}
 
+fn workerInner(
+    io: Io,
+    gpa: Allocator,
+    work_queue: *Io.Queue(Io.net.Stream),
+    path: []const u8,
+    lua_script: []const u8,
+    lua_script_compiled: []const u8,
+) !void {
     var arena_impl: std.heap.ArenaAllocator = .init(gpa);
     defer arena_impl.deinit();
 
@@ -149,22 +236,23 @@ fn Worker(
     defer gpa.free(write_buf);
 
     var lua: zlua.State = .{ .gpa = gpa };
-    lua.new(0) catch |err| {
-        // FIX:  handle error better
-        std.debug.panic("{t}", .{err});
-    };
+    try lua.new(0);
     defer lua.close();
 
     lua.openLibs();
 
+    lua.loadBuffer(lsx_runtime, "@lsx-runtime") catch |err| {
+        log.err("Failed to load LSX runtime {t}: {s}", .{ err, lua.toLString(-1) });
+        return err;
+    };
+    lua.pcall(0, 0, 0) catch |err| {
+        log.err("Failed to initialize LSX runtime {t}: {s}", .{ err, lua.toLString(-1) });
+        return err;
+    };
+
     _ = lua.getGlobal("package");
     _ = lua.getField(-1, "preload");
     const preload = lua.getTop();
-
-    lua.loadBuffer(etlua, "@etlua.lua") catch |err| {
-        std.debug.panic("Failed to loadBuffer {t}", .{err});
-    };
-    lua.setField(preload, "etlua");
 
     var router: Router = .empty;
     defer router.deinit(gpa);
@@ -175,12 +263,10 @@ fn Worker(
     lua.pushCClosure(luaopen_twig, 1);
     lua.setField(preload, "twig");
 
-    // TODO: use @{path}/main.lua
-    _ = path;
-    lua.loadBuffer(lua_script, "@main.lua") catch |err| {
+    // The script was loaded from the configured site path by listen().
+    lua.loadBuffer(lua_script_compiled, "@main.lua") catch {
         log.err("{s}\n{s}", .{ lua.toLString(-1), lua_script });
-        // return err;
-        std.debug.panic("failed to load lua buffer, {t}", .{err});
+        return Io.Cancelable.Canceled;
     };
 
     lua.pcall(0, 0, 0) catch |err| {
@@ -193,7 +279,7 @@ fn Worker(
 
     while (true) {
         const stream = work_queue.getOne(io) catch |err| switch (err) {
-            Io.Cancelable.Canceled => |e| return e,
+            Io.Cancelable.Canceled => |e| return e, // propegate cancelation
             else => break,
         };
         defer stream.close(io);
@@ -204,14 +290,7 @@ fn Worker(
         var writer = stream.writer(io, write_buf);
         const out = &writer.interface;
 
-        handleConnection(io, arena, lua, &router, in, out) catch |err| switch (err) {
-            Io.Cancelable.Canceled => |e| return e,
-            else => if (@errorReturnTrace()) |trace| {
-                // FIX: uncomment when @errorReturnTrace returns std.debug.StackTrace
-                _ = trace;
-                // std.debug.dumpStackTrace(trace);
-            },
-        };
+        try handleConnection(io, arena, lua, &router, in, out);
 
         if (!arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 })) {
             log.warn("arena failed to reset", .{});
@@ -311,6 +390,8 @@ fn handleConnection(io: Io, arena: Allocator, lua: zlua.State, router: *const Ro
 
 const LuaContext = struct {
     gpa: std.mem.Allocator,
+    io: Io,
+    site_path: []const u8,
     router: *Router,
 };
 

@@ -9,7 +9,6 @@ const zlua = @import("zlua");
 
 const Cache = @import("Cache.zig");
 const http = @import("http.zig");
-
 const server = @import("server.zig");
 
 const log = std.log.scoped(.server);
@@ -28,10 +27,6 @@ const MiB = 1024 * KiB;
 
 var global_buf: [build_options.fba_size * MiB]u8 = undefined;
 var fba_impl: std.heap.FixedBufferAllocator = .init(&global_buf);
-
-// TODO: get from config.zon or config.lua
-const ADDRESS = "0.0.0.0";
-const PORT = 6969;
 
 const Context = struct {
     gpa: Allocator,
@@ -63,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     zalloc.io = io;
 
     // Starts the server, this is blocking.
-    try server.listen(io, gpa, arena, ADDRESS, PORT, path);
+    try server.listen(io, gpa, arena, path);
 }
 
 /// Logs the client ip and port forwarded by caddy

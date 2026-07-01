@@ -3,16 +3,20 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const etlua = @embedFile("etlua");
 
 const zalloc = @import("zalloc");
+const zlua = @import("zlua");
 
 const Cache = @import("Cache.zig");
 const http = @import("http.zig");
 
+const etlua = @import("etlua");
+
 const log = std.log.scoped(.server);
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 const PUBLIC_DIR = "public";
+
+const server = @import("server.zig");
 
 pub const std_options: std.Options = .{
     .log_level = switch (builtin.mode) {
@@ -27,12 +31,12 @@ const MiB = 1024 * KiB;
 var global_buf: [build_options.fba_size * MiB]u8 = undefined;
 var fba_impl: std.heap.FixedBufferAllocator = .init(&global_buf);
 
+// TODO: get from config.zon or config.lua
 const ADDRESS = "0.0.0.0";
 const PORT = 6969;
 
 const Context = struct {
     gpa: Allocator,
-    cache: *Cache,
     io: Io,
 };
 
@@ -47,94 +51,50 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
 
-    var lua: zlua.State = .{ .gpa = gpa };
-    try lua.new(0);
-    defer lua.close();
+    // TODO: actual arg parsing
+    var args_it = try init.minimal.args.iterateAllocator(arena);
 
-    lua.openLibs();
+    _ = args_it.next().?;
 
-    _ = lua.getGlobal("package");
-    _ = lua.getField(-1, "preload");
-    const preload = lua.getTop();
+    const path = args_it.next().?;
 
-    try lua.loadBuffer(etlua, "@etlua.lua");
-    lua.setField(preload, "etlua");
-
-    const index_template = try std.Io.Dir.readFileAlloc(
-        .cwd(),
-        io,
-        "templates/index.html",
-        arena,
-        .unlimited,
-    );
-    const article_template = try std.Io.Dir.readFileAlloc(
-        .cwd(),
-        io,
-        "templates/article_template.html",
-        arena,
-        .unlimited,
-    );
-
-    const load_etlua = try std.fmt.allocPrint(arena,
-        \\global assert, require
-        \\local etlua = require("etlua")
-        \\global IndexTemplate = assert(etlua.compile([[{s}]]))
-        \\global ArticleTemplate = assert(etlua.compile([[{s}]]))
-    , .{
-        index_template,
-        article_template,
-    });
-    lua.loadBuffer(load_etlua, "@load_etlua.lua") catch |err| {
-        log.err("{s}\n{s}", .{ lua.toLString(-1), load_etlua });
-        return err;
-    };
-
-    lua.pcall(0, 0, 0) catch |err| {
-        log.err("{s}", .{lua.toLString(-1)});
-        return err;
-    };
-
-    var cache: Cache = .empty;
-    defer cache.deinit(gpa);
-
-    var server: http.Server(Context) = .init(Context{
-        .cache = &cache,
-        .gpa = gpa,
-        .io = io,
-    });
-    defer server.deinit(gpa);
+    std.log.debug("path = {s}", .{path});
 
     // set allocator for c libs
     zalloc.allocator = gpa;
     zalloc.io = io;
 
-    {
-        const start = Io.Clock.real.now(io);
-        try cache.addDirectory(io, gpa, PUBLIC_DIR, &lua);
+    // var cache: Cache = .empty;
+    // defer cache.deinit(gpa);
 
-        const elapsed = std.Io.Timestamp.durationTo(start, Io.Clock.real.now(io));
-        log.info("cache took {f} to generate", .{elapsed});
-    }
+    // {
+    //     const start = Io.Clock.real.now(io);
+    //     try cache.addDirectory(io, gpa, PUBLIC_DIR, &lua);
+    //
+    //     const elapsed = std.Io.Timestamp.durationTo(start, Io.Clock.real.now(io));
+    //     log.info("cache took {f} to generate", .{elapsed});
+    // }
 
-    var update_cache_fut = try io.concurrent(updateCache, .{ &cache, io, gpa, &lua });
-    defer update_cache_fut.cancel(io) catch {};
+    // var update_cache_fut = try io.concurrent(updateCache, .{ &cache, io, gpa, &lua });
+    // defer update_cache_fut.cancel(io) catch {};
 
-    var cache_it = cache.entries.iterator();
-    while (cache_it.next()) |entry| {
-        log.debug("cache contain: {s}", .{entry.key_ptr.*});
-    }
+    // var cache_it = cache.entries.iterator();
+    // while (cache_it.next()) |entry| {
+    //     log.debug("cache contain: {s}", .{entry.key_ptr.*});
+    // }
 
-    try server.router.get(gpa, "/", indexHandler);
-    try server.router.get(gpa, "/style.css", indexHandler);
-    try server.router.get(gpa, "/favicon.ico", indexHandler);
-
-    try server.router.get(gpa, "/article/:id", articleHandler);
-    if (builtin.mode == .Debug) {
-        try server.router.get(gpa, "/events", eventHandler);
-    }
+    // try server.router.get(gpa, "/", indexHandler);
+    // try server.router.get(gpa, "/style.css", indexHandler);
+    // try server.router.get(gpa, "/favicon.ico", indexHandler);
+    //
+    // try server.router.get(gpa, "/article/:id", articleHandler);
+    // if (builtin.mode == .Debug) {
+    //     try server.router.get(gpa, "/events", eventHandler);
+    // }
+    //
 
     // Starts the server, this is blocking.
-    try server.listen(io, gpa, ADDRESS, PORT);
+    try server.listen(io, gpa, arena, ADDRESS, PORT, path);
 }
 
 fn indexHandler(req: *http.Request, ctx: *Context) !void {
@@ -203,7 +163,6 @@ test "all" {
     std.testing.refAllDecls(@This());
 }
 
-const zlua = @import("zlua");
 test "lua templating" {
     const gpa = std.testing.allocator;
     var lua: zlua.State = .{ .gpa = gpa };

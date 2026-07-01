@@ -175,20 +175,6 @@ fn Worker(
     lua.pushCClosure(luaopen_twig, 1);
     lua.setField(preload, "twig");
 
-    // const load_etlua = std.fmt.allocPrint(arena,
-    //     \\global assert, require
-    //     \\local etlua = require("etlua")
-    //     // \\global IndexTemplate = assert(etlua.compile([[{s}]]))
-    //     // \\global ArticleTemplate = assert(etlua.compile([[{s}]]))
-    // , .{
-    //     // index_template,
-    //     // article_template,
-    // }) catch |err| {
-    //     // FIX: better error handling
-    //     std.debug.panic("Failed to allocprint load_etlua: {t}", .{err});
-    // };
-    //
-
     // TODO: use @{path}/main.lua
     _ = path;
     lua.loadBuffer(lua_script, "@main.lua") catch |err| {

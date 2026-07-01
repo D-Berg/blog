@@ -4,7 +4,6 @@ const Io = std.Io;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 
-const etlua = @import("etlua");
 const zalloc = @import("zalloc");
 const zlua = @import("zlua");
 
@@ -63,88 +62,8 @@ pub fn main(init: std.process.Init) !void {
     zalloc.allocator = gpa;
     zalloc.io = io;
 
-    // var cache: Cache = .empty;
-    // defer cache.deinit(gpa);
-
-    // {
-    //     const start = Io.Clock.real.now(io);
-    //     try cache.addDirectory(io, gpa, PUBLIC_DIR, &lua);
-    //
-    //     const elapsed = std.Io.Timestamp.durationTo(start, Io.Clock.real.now(io));
-    //     log.info("cache took {f} to generate", .{elapsed});
-    // }
-
-    // var update_cache_fut = try io.concurrent(updateCache, .{ &cache, io, gpa, &lua });
-    // defer update_cache_fut.cancel(io) catch {};
-
-    // var cache_it = cache.entries.iterator();
-    // while (cache_it.next()) |entry| {
-    //     log.debug("cache contain: {s}", .{entry.key_ptr.*});
-    // }
-
-    // try server.router.get(gpa, "/", indexHandler);
-    // try server.router.get(gpa, "/style.css", indexHandler);
-    // try server.router.get(gpa, "/favicon.ico", indexHandler);
-    //
-    // try server.router.get(gpa, "/article/:id", articleHandler);
-    // if (builtin.mode == .Debug) {
-    //     try server.router.get(gpa, "/events", eventHandler);
-    // }
-    //
-
     // Starts the server, this is blocking.
     try server.listen(io, gpa, arena, ADDRESS, PORT, path);
-}
-
-// TODO: port to lua
-fn indexHandler(req: *http.Request, ctx: *Context) !void {
-    const cache = ctx.cache;
-    // const gpa = ctx.gpa;
-    const io = ctx.io;
-
-    var log_client_future = io.async(logClient, .{&req.http_req});
-    defer log_client_future.cancel(io);
-
-    const path = req.http_req.head.target;
-
-    if (std.mem.eql(u8, path, "/")) {
-        try req.http_req.respond(cache.get(io, "index").?.content, .{});
-    } else if (std.mem.eql(u8, path, "/style.css")) {
-        try req.http_req.respond("", .{});
-    } else if (std.mem.eql(u8, path, "/favicon.ico")) {
-        try req.http_req.respond("", .{});
-    } else if (cache.get(io, path)) |file| {
-        try req.http_req.respond(file.content, .{});
-    } else {
-        log.warn("404: {s}", .{path});
-        // try req.respond(files.NOT_FOUND, .{});
-    }
-
-    log_client_future.await(io);
-}
-
-fn articleHandler(req: *http.Request, ctx: *Context) !void {
-    _ = req;
-    _ = ctx;
-    log.debug("article handler", .{});
-}
-
-fn eventHandler(req: *http.Request, ctx: *Context) !void {
-    _ = ctx;
-    _ = req;
-
-    // log.info("EVEEEEEENT", .{});
-    // try req.respond(
-    //     \\data: reload
-    //     \\
-    //     \\
-    // , .{
-    //     .extra_headers = &.{
-    //         .{ .name = "Content-Type", .value = "text/event-stream" },
-    //     },
-    //     .status = .ok,
-    //     .keep_alive = true,
-    // });
 }
 
 /// Logs the client ip and port forwarded by caddy
@@ -161,55 +80,6 @@ fn logClient(req: *std.http.Server.Request) void {
 
 test "all" {
     std.testing.refAllDecls(@This());
-}
-
-test "lua templating" {
-    const gpa = std.testing.allocator;
-    var lua: zlua.State = .{ .gpa = gpa };
-    try lua.new(0);
-    defer lua.close();
-
-    lua.openLibs();
-
-    _ = lua.getGlobal("package");
-    _ = lua.getField(-1, "preload");
-    const preload = lua.getTop();
-
-    try lua.loadBuffer(etlua, "@etlua.lua");
-    lua.setField(preload, "etlua");
-
-    lua.pop(2);
-
-    try lua.loadBuffer(
-        \\local etlua = require("etlua")
-        \\local template = etlua.compile([[
-        \\Hello <%= name %>,
-        \\Here are your items:
-        \\<% for i, item in pairs(items) do %>
-        \\ * <%= item .. " " .. i -%>
-        \\<% end %>
-        \\]])
-        \\return template({
-        \\  name = "leafo",
-        \\  items = { "Shoe", "Reflector", "Scarf" }
-        \\})
-        \\
-    , "@test.lua");
-
-    lua.pcall(0, 1, 0) catch |err| {
-        std.debug.print("{s}\n", .{lua.toLString(-1)});
-        return err;
-    };
-
-    try std.testing.expectEqualStrings(
-        \\Hello leafo,
-        \\Here are your items:
-        \\
-        \\ * Shoe 1
-        \\ * Reflector 2
-        \\ * Scarf 3
-        \\
-    , lua.toLString(-1));
 }
 
 fn updateCache(cache: *Cache, io: Io, gpa: Allocator, lua: *const zlua.State) !void {

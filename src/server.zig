@@ -28,12 +28,15 @@ pub fn listen(
     port: u16,
     path: []const u8,
 ) !void {
-    const main_lua = try Io.Dir.cwd().readFileAlloc(
+    const main_lua = Io.Dir.cwd().readFileAlloc(
         io,
         try std.fs.path.join(arena, &.{ path, "main.lua" }),
         arena,
-        .unlimited,
-    );
+        .limited(4 * 1024 * 1024),
+    ) catch |err| {
+        log.err("Failed to open {f} with error: {t}", .{ std.fs.path.fmtJoin(&.{ path, "main.lua" }), err });
+        return err;
+    };
 
     const address = try net.IpAddress.parseIp4(addr, port);
 

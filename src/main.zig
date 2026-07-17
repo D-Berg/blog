@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
 
     _ = args_it.next().?;
 
-    const path = args_it.next().?;
+    const path = args_it.next() orelse ".";
 
     std.log.debug("path = {s}", .{path});
 
@@ -96,6 +96,7 @@ pub fn main(init: std.process.Init) !void {
     try server.listen(io, gpa, arena, ADDRESS, PORT, path);
 }
 
+// TODO: port to lua
 fn indexHandler(req: *http.Request, ctx: *Context) !void {
     const cache = ctx.cache;
     // const gpa = ctx.gpa;

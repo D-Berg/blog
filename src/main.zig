@@ -4,19 +4,18 @@ const Io = std.Io;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 
+const etlua = @import("etlua");
 const zalloc = @import("zalloc");
 const zlua = @import("zlua");
 
 const Cache = @import("Cache.zig");
 const http = @import("http.zig");
 
-const etlua = @import("etlua");
+const server = @import("server.zig");
 
 const log = std.log.scoped(.server);
 var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
 const PUBLIC_DIR = "public";
-
-const server = @import("server.zig");
 
 pub const std_options: std.Options = .{
     .log_level = switch (builtin.mode) {

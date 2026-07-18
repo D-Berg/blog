@@ -447,8 +447,8 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
 
     const twig = lua.getTop();
 
-    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch {
-        @panic("Failed toUserdataT");
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch |err| {
+        lua.Lerror("%s", .{@errorName(err).ptr});
     };
 
     lua.pushLightUserdata(ctx);
@@ -468,8 +468,8 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
 
 fn twig_register_route(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
-    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch {
-        @panic("Failed toUserdataT");
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch |err| {
+        lua.Lerror("%s", .{@errorName(err).ptr});
     };
 
     const path = lua.checkLString(1);
@@ -485,8 +485,8 @@ fn twig_register_route(s: ?*zlua.LuaState) callconv(.c) c_int {
 
     log.debug("Called twig.route({s}, {t})", .{ path, method });
 
-    ctx.router.addRoute(ctx.gpa, path, handler, method) catch {
-        @panic("Failed to register route");
+    ctx.router.addRoute(ctx.gpa, path, handler, method) catch |err| {
+        lua.Lerror("Failed to register route: %s", .{@errorName(err).ptr});
     };
 
     return 0;
@@ -496,21 +496,30 @@ fn twig_register_route(s: ?*zlua.LuaState) callconv(.c) c_int {
 // twig.static("/", "static") serves site/static/style.css at /style.css.
 fn twig_static(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
-    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch @panic("invalid twig context");
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch |err| {
+        lua.Lerror("%s", .{@errorName(err).ptr});
+    };
     const prefix = lua.checkLString(1);
     const directory = lua.checkLString(2);
 
     const route = std.fmt.allocPrint(ctx.gpa, "{s}{s}", .{
-        if (std.mem.endsWith(u8, prefix, "/")) prefix[0 .. prefix.len - 1] else prefix,
+        if (std.mem.endsWith(u8, prefix, "/"))
+            prefix[0 .. prefix.len - 1]
+        else
+            prefix,
         "/*path",
-    }) catch @panic("failed to allocate static route");
+    }) catch |err| {
+        lua.Lerror("failed to allocate static route: %s", .{@tagName(err).err});
+    };
     defer ctx.gpa.free(route);
 
     lua.pushLightUserdata(ctx);
     _ = lua.pushLString(directory);
     lua.pushCClosure(twig_serve_static, 2);
     const handler = lua.ref(zlua.REGISTRYINDEX);
-    ctx.router.addRoute(ctx.gpa, route, handler, .GET) catch @panic("failed to register static route");
+    ctx.router.addRoute(ctx.gpa, route, handler, .GET) catch |err| {
+        lua.Lerror("failed to register static route: %s", .{@errorName(err).ptr});
+    };
     return 0;
 }
 

@@ -9,14 +9,6 @@ twig.get("/", function()
     })
 end)
 
-
-twig.route("/efjij", "deji", function()
-    return twig.render("templates/index.lsx", {
-        entries = {},
-        is_debug = false
-    })
-end)
-
 twig.get("/article/:name", function(self)
     return twig.render("templates/article.lsx", {
         name = self.params.name

@@ -472,24 +472,32 @@ fn twig_register_route(s: ?*zlua.LuaState) callconv(.c) c_int {
         lua.Lerror("%s", .{@errorName(err).ptr});
     };
 
-    const path = lua.checkLString(1);
+    const path = lua.checkString(1);
     const method_str = lua.checkString(2);
     lua.checkType(3, .function);
     lua.pushValue(3); // copy handler function onto stack
 
-    const handler = lua.ref(zlua.REGISTRYINDEX); // store handler into registry
-
-    const method = std.meta.stringToEnum(std.http.Method, method_str) orelse {
-        lua.Lerror("twig.route: Unknown method, recieved '%s'", .{method_str.ptr});
-    };
-
-    log.debug("Called twig.route({s}, {t})", .{ path, method });
-
-    ctx.router.addRoute(ctx.gpa, path, handler, method) catch |err| {
+    twigRegisterRoute(&lua, ctx, path, method_str) catch |err| {
         lua.Lerror("Failed to register route: %s", .{@errorName(err).ptr});
     };
 
     return 0;
+}
+
+fn twigRegisterRoute(
+    lua: *const zlua.State,
+    ctx: *const LuaContext,
+    path: [:0]const u8,
+    method_str: [:0]const u8,
+) !void {
+    const handler = lua.ref(zlua.REGISTRYINDEX); // store handler into registry
+    errdefer lua.unref(zlua.REGISTRYINDEX, handler);
+
+    const method = std.meta.stringToEnum(std.http.Method, method_str) orelse {
+        return error.UnknownMethod;
+    };
+
+    try ctx.router.addRoute(ctx.gpa, path, handler, method);
 }
 
 // Register a directory as a wildcard GET route. For example,
@@ -509,7 +517,7 @@ fn twig_static(s: ?*zlua.LuaState) callconv(.c) c_int {
             prefix,
         "/*path",
     }) catch |err| {
-        lua.Lerror("failed to allocate static route: %s", .{@tagName(err).err});
+        lua.Lerror("failed to allocate static route: %s", .{@errorName(err).ptr});
     };
     defer ctx.gpa.free(route);
 
@@ -574,44 +582,39 @@ fn twig_render_lsx(s: ?*zlua.LuaState) callconv(.c) c_int {
         return 1;
     };
 
-    const relative = lua.checkLString(1);
+    var arena_impl: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const relative = lua.checkString(1);
     const props_index: zlua.Idx = 2;
-    const file_path = std.fs.path.join(ctx.gpa, &.{ ctx.site_path, relative }) catch {
+
+    const file_path = std.fs.path.join(arena, &.{ ctx.site_path, relative }) catch {
         _ = lua.pushString("could not build LSX path");
         return 1;
     };
-    defer ctx.gpa.free(file_path);
 
-    const source = Io.Dir.cwd().readFileAlloc(ctx.io, file_path, ctx.gpa, .limited(4 * 1024 * 1024)) catch |err| {
+    const source = Io.Dir.cwd().readFileAlloc(ctx.io, file_path, arena, .limited(4 * 1024 * 1024)) catch |err| {
         if (err == std.Io.Cancelable.Canceled) {
             ctx.io.recancel();
         }
-        const message = std.fmt.allocPrint(ctx.gpa, "could not read LSX file '{s}': {t}", .{ relative, err }) catch {
-            _ = lua.pushString("could not read LSX file");
-            return 1;
-        };
-        defer ctx.gpa.free(message);
-        _ = lua.pushLString(message);
+        _ = lua.pushfString("could not read LSX file '%s': %s", .{ relative.ptr, @errorName(err).ptr });
         return 1;
     };
-    defer ctx.gpa.free(source);
 
-    const filename = lsx.safeName(ctx.gpa, file_path) catch {
+    const filename = lsx.safeName(arena, file_path) catch {
         _ = lua.pushString("could not normalize LSX filename");
         return 1;
     };
-    defer ctx.gpa.free(filename);
 
-    const generated = lsx.transpileLSX(ctx.gpa, source, filename) catch |err| {
-        const message = std.fmt.allocPrint(ctx.gpa, "could not transpile LSX file '{s}': {t}", .{ relative, err }) catch {
+    const generated = lsx.transpileLSX(arena, source, filename) catch |err| {
+        const message = std.fmt.allocPrint(arena, "could not transpile LSX file '{s}': {t}", .{ relative, err }) catch {
             _ = lua.pushString("could not transpile LSX file");
             return 1;
         };
-        defer ctx.gpa.free(message);
         _ = lua.pushLString(message);
         return 1;
     };
-    defer ctx.gpa.free(generated);
 
     _ = lua.getGlobal("bhp");
     _ = lua.getField(-1, "_sources");
@@ -620,29 +623,35 @@ fn twig_render_lsx(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.setTable(-3);
     lua.pop(2);
 
-    const chunk_name = ctx.gpa.dupeZ(u8, filename) catch {
+    const chunk_name = arena.dupeZ(u8, filename) catch {
         _ = lua.pushString("could not allocate LSX chunk name");
         return 1;
     };
-    defer ctx.gpa.free(chunk_name);
 
     lua.loadBuffer(generated, chunk_name) catch |err| {
-        const message = std.fmt.allocPrint(ctx.gpa, "could not load LSX file '{s}': {t}: {s}", .{ relative, err, lua.toLString(-1) }) catch {
+        const message = std.fmt.allocPrint(
+            arena,
+            "could not load LSX file '{s}': {t}: {s}",
+            .{ relative, err, lua.toLString(-1) },
+        ) catch {
             _ = lua.pushString("could not load LSX file");
             return 1;
         };
-        defer ctx.gpa.free(message);
+
         lua.pop(1);
         _ = lua.pushLString(message);
         return 1;
     };
     lua.pushValue(props_index);
     lua.pcall(1, 1, 0) catch |err| {
-        const message = std.fmt.allocPrint(ctx.gpa, "could not execute LSX file '{s}': {t}: {s}", .{ relative, err, lua.toLString(-1) }) catch {
+        const message = std.fmt.allocPrint(
+            arena,
+            "could not execute LSX file '{s}': {t}: {s}",
+            .{ relative, err, lua.toLString(-1) },
+        ) catch {
             _ = lua.pushString("could not execute LSX file");
             return 1;
         };
-        defer ctx.gpa.free(message);
         lua.pop(1);
         _ = lua.pushLString(message);
         return 1;
@@ -652,11 +661,14 @@ fn twig_render_lsx(s: ?*zlua.LuaState) callconv(.c) c_int {
     _ = lua.getField(-1, "render");
     lua.pushValue(3);
     lua.pcall(1, 1, 0) catch |err| {
-        const message = std.fmt.allocPrint(ctx.gpa, "could not render LSX file '{s}': {t}: {s}", .{ relative, err, lua.toLString(-1) }) catch {
+        const message = std.fmt.allocPrint(
+            arena,
+            "could not render LSX file '{s}': {t}: {s}",
+            .{ relative, err, lua.toLString(-1) },
+        ) catch {
             _ = lua.pushString("could not render LSX file");
             return 1;
         };
-        defer ctx.gpa.free(message);
         lua.pop(1);
         _ = lua.pushLString(message);
         return 1;

@@ -1,7 +1,4 @@
 const std = @import("std");
-const Build = std.Build;
-const Options = Build.Step.Options;
-const log = std.log.scoped(.build);
 const manifest = @import("build.zig.zon");
 
 const zalloc = @import("zalloc");
@@ -67,7 +64,7 @@ pub fn build(b: *std.Build) !void {
 fn makeModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     strip: bool,
     build_options: *std.Build.Step.Options,
 ) *std.Build.Module {
@@ -87,18 +84,6 @@ fn makeModule(
     });
     exe_mod.addOptions("build_options", build_options);
 
-    if (target.result.os.tag == .macos) {
-        const core_services = b.addTranslateC(.{
-            .link_libc = true,
-            .optimize = optimize,
-            .target = target,
-            .root_source_file = b.path("include/fsevent.h"),
-        });
-        exe_mod.addImport("coreservices", core_services.createModule());
-        exe_mod.linkFramework("coreservices", .{ .needed = true });
-        exe_mod.linkFramework("corefoundation", .{ .needed = true });
-    }
-
     const zlua_dep = b.dependency("zlua", .{
         .target = target,
         .optimize = optimize,
@@ -111,9 +96,6 @@ fn makeModule(
     });
 
     const md4c_dep = b.dependency("md4c", .{});
-
-
-
     const md4c_h = b.addTranslateC(.{
         .root_source_file = b.path("include/c.h"),
         .target = target,
@@ -143,7 +125,6 @@ fn makeModule(
         .linkage = .static,
     });
 
-    // the executable from your call to b.addExecutable(...)
     exe_mod.linkLibrary(zalloc_dep.artifact("zalloc"));
     exe_mod.addImport("md4c", md4c_h.createModule());
     exe_mod.linkLibrary(md4c_lib);
@@ -160,7 +141,7 @@ fn makeDeployment(b: *std.Build, build_options: *std.Build.Step.Options) !void {
         .os_tag = .linux,
         .cpu_arch = .x86_64,
         .abi = .musl,
-    }), .ReleaseFast, true, build_options);
+    }), .fast, true, build_options);
 
     const exe = b.addExecutable(.{
         .name = "blog",

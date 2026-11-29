@@ -1,0 +1,91 @@
+local props = ...
+local class = props.class
+local title = class and (class.title .. " | Common Kiln") or "Common Kiln | Workshop schedule"
+local content
+
+if class then
+    content = <article class="detail wrap">
+        <a class="back-link" href="/#schedule">Back to the schedule</a>
+        <div class="detail-grid">
+            <header>
+                <p class="kicker">{ class.format.label }</p>
+                <h1>{ class.title }</h1>
+                <p class="lede">{ class.summary }</p>
+            </header>
+            <dl class="ticket facts">
+                <div><dt>When</dt><dd>{ class.day }, { class.date }<br />{ class.time }</dd></div>
+                <div><dt>Experience</dt><dd>{ class.level }</dd></div>
+                <div><dt>Class size</dt><dd>{ class.capacity }</dd></div>
+            </dl>
+        </div>
+        <section class="class-info" aria-labelledby="class-info">
+            <h2 id="class-info">In this class</h2>
+            <p>{ class.details }</p>
+            <h2>What’s included</h2>
+            <p>{ class.materials }</p>
+        </section>
+    </article>
+else
+    local filters = {}
+    for _, filter in ipairs(props.formats) do
+        filters[#filters + 1] = <a href={ filter.path .. "#schedule" } aria-current={ props.active == filter and "page" or false }>{ filter.label }</a>
+    end
+
+    local rows = {}
+    for _, item in ipairs(props.classes) do
+        rows[#rows + 1] = <li class="class-row">
+            <div class="class-date"><span>{ item.day }</span><strong>{ item.date }</strong><span>{ item.time }</span></div>
+            <div>
+                <span class={ "format " .. item.format.slug }>{ item.format.label }</span>
+                <h3><a href={ "/class/" .. item.slug }>{ item.title }</a></h3>
+                <p>{ item.summary }</p>
+            </div>
+            <div class="class-level"><span>{ item.level }</span><strong>{ item.capacity }</strong></div>
+        </li>
+    end
+
+    content = <>
+        <section class="hero">
+            <div class="hero-grid wrap">
+                <div>
+                    <p class="kicker">Community ceramics studio</p>
+                    <h1>Make something<br />with clay.</h1>
+                    <p class="lede">Small, hands-on classes in handbuilding, wheel throwing, and glazing.</p>
+                    <a class="button" href="#schedule">See the classes</a>
+                </div>
+                <aside class="ticket season" aria-label="April workshops">
+                    <span>Workshop dates</span>
+                    <strong>April</strong>
+                    <span>April 10–17, 2027</span>
+                </aside>
+            </div>
+        </section>
+        <section class="schedule wrap" id="schedule" aria-labelledby="schedule-title">
+            <div class="schedule-heading">
+                <h2 id="schedule-title">Workshop schedule</h2>
+                <nav class="filters" aria-label="Class formats">{ filters }</nav>
+            </div>
+            <ul class="class-list">{ rows }</ul>
+        </section>
+    </>
+end
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="A sample calendar for a community ceramics studio." />
+    <title>{ title }</title>
+    <link rel="stylesheet" href="/assets/studio.css" />
+</head>
+<body>
+    <header class="masthead wrap">
+        <a class="wordmark" href="/">Common Kiln<span>.</span></a>
+        <nav aria-label="Primary"><a href="/#schedule">Workshops</a></nav>
+    </header>
+    <main>{ content }</main>
+    <footer class="footer wrap"><span>Common Kiln</span><span>Sample studio schedule</span></footer>
+</body>
+</html>
+</>

@@ -9,9 +9,8 @@ const zlua = @import("zlua");
 
 const http = @import("http.zig");
 const Router = http.Router;
-const Method = http.Method;
-const Url = http.Url;
 const lsx = @import("lsx.zig");
+const Watcher = @import("watch.zig");
 
 const etlua = @embedFile("etlua");
 const lsx_runtime = @embedFile("lsx/render.lua");
@@ -27,25 +26,32 @@ const Config = struct {
     port: u16,
 };
 
+const Site = struct {
+    path: []const u8,
+    main_path: []const u8,
+    chunk_name: [:0]const u8,
+    initial_script: []const u8,
+    revision: Watcher.Revision = .init(0),
+};
+
 // blocks
 pub fn listen(
     io: Io,
     gpa: Allocator,
     arena: Allocator,
     path: []const u8,
+    watch: bool,
 ) !void {
-    const main_lua_path = try std.fs.path.joinZ(arena, &.{ path, "main.lua" });
+    var watcher = if (watch) try Watcher.init(io, gpa, path) else null;
+    defer if (watcher) |*w| w.deinit();
 
-    const main_lua = Io.Dir.cwd().readFileAlloc(
-        io,
-        main_lua_path,
-        arena,
-        .limited(4 * 1024 * 1024),
-    ) catch |err| {
-        log.err("Failed to open {f} with error: {t}", .{ std.fs.path.fmtJoin(&.{ path, "main.lua" }), err });
-        return err;
+    const main_lua_path = try std.fs.path.join(arena, &.{ path, "main.lua" });
+    var site: Site = .{
+        .path = path,
+        .main_path = main_lua_path,
+        .chunk_name = try std.fmt.allocPrintSentinel(arena, "@{s}", .{main_lua_path}, 0),
+        .initial_script = &.{},
     };
-
     var config: Config = .{ .addr = "127.0.0.1", .port = 8000 };
 
     // preload and compile main.lua to error fast for syntax errors
@@ -55,20 +61,21 @@ pub fn listen(
         try lua.new(0);
         defer lua.close();
 
-        lua.loadFile(io, main_lua_path) catch |err| {
-            log.err("{t}: {s}", .{ err, lua.toLString(-1) });
-            return err;
-        };
+        try loadMain(io, gpa, &lua, &site);
         try lua.dump(&main_lua_compiled_writer.writer, false);
         lua.pop(1); // pop main.lua
 
         // load config
-        lua.doFile(io, try std.fs.path.joinZ(arena, &.{ path, "config.lua" })) catch |err| {
-            log.debug("missing or malformed config.lua, {t}: {s}", .{ err, lua.toLString(-1) });
+        lua.doFile(io, try std.fs.path.join(arena, &.{ path, "config.lua" })) catch |err| {
+            log.debug("missing or malformed config.lua, {t}: {s}", .{ err, luaErrorMessage(&lua) });
             break :load_main_and_config;
         };
 
         const lua_config = lua.getTop();
+        if (lua_config == 0 or lua.typeOf(lua_config) != .table) {
+            log.warn("config.lua must return a table, using defaults", .{});
+            break :load_main_and_config;
+        }
         switch (lua.getField(lua_config, "address")) {
             .string => {
                 config.addr = try arena.dupe(u8, lua.toLString(-1));
@@ -82,10 +89,10 @@ pub fn listen(
         switch (lua.getField(lua_config, "port")) {
             .number => {
                 const num = lua.toInteger(-1);
-                if (num <= std.math.maxInt(u16)) {
+                if (num >= 0 and num <= std.math.maxInt(u16)) {
                     config.port = @intCast(num);
                 } else {
-                    log.warn("port number of {d} is too big, using default port of {d}", .{ num, config.port });
+                    log.warn("port number {d} is out of range, using default port {d}", .{ num, config.port });
                 }
             },
             .string => {
@@ -100,6 +107,11 @@ pub fn listen(
         }
         lua.pop(1);
     }
+
+    site.initial_script = main_lua_compiled_writer.written();
+    var watch_task = if (watcher) |*w| try io.concurrent(Watcher.run, .{ w, io, &site.revision }) else null;
+    defer if (watch_task) |*task| task.cancel(io) catch {};
+    if (watch) log.info("watching {s} for file changes", .{path});
 
     const address = try net.IpAddress.parseIp4(config.addr, config.port);
 
@@ -121,7 +133,7 @@ pub fn listen(
     });
     defer tcp_server.deinit(io);
 
-    log.info("listening on {f}", .{address});
+    log.info("listening on http://{f}", .{address});
 
     var event_queue_buf: [100]Event = undefined;
     var event_queue: Io.Queue(Event) = .init(&event_queue_buf);
@@ -136,9 +148,7 @@ pub fn listen(
             &work_queue,
             &event_queue,
             id,
-            path,
-            main_lua,
-            main_lua_compiled_writer.written(),
+            &site,
         });
     }
 
@@ -214,12 +224,10 @@ fn Worker(
     work_queue: *Io.Queue(Io.net.Stream),
     event_queue: *Io.Queue(Event),
     id: usize,
-    path: []const u8,
-    lua_script: []const u8,
-    lua_script_compiled: []const u8,
+    site: *const Site,
 ) Io.Cancelable!void {
     defer log.debug("worker({d}) shutdown", .{id});
-    workerInner(io, gpa, work_queue, path, lua_script, lua_script_compiled) catch |err| {
+    workerInner(io, gpa, work_queue, site) catch |err| {
         switch (err) {
             Io.Cancelable.Canceled => {},
             else => {
@@ -237,9 +245,7 @@ fn workerInner(
     io: Io,
     gpa: Allocator,
     work_queue: *Io.Queue(Io.net.Stream),
-    path: []const u8,
-    lua_script: []const u8,
-    lua_script_compiled: []const u8,
+    site: *const Site,
 ) !void {
     var arena_impl: std.heap.ArenaAllocator = .init(gpa);
     defer arena_impl.deinit();
@@ -258,51 +264,8 @@ fn workerInner(
     };
     defer gpa.free(write_buf);
 
-    var lua: zlua.State = .{ .gpa = gpa };
-    try lua.new(0);
-    defer lua.close();
-
-    lua.openLibs();
-
-    lua.loadBuffer(lsx_runtime, "@lsx-runtime") catch |err| {
-        log.err("Failed to load LSX runtime {t}: {s}", .{ err, lua.toLString(-1) });
-        return err;
-    };
-    lua.pcall(0, 0, 0) catch |err| {
-        log.err("Failed to initialize LSX runtime {t}: {s}", .{ err, lua.toLString(-1) });
-        return err;
-    };
-
-    _ = lua.getGlobal("package");
-    _ = lua.getField(-1, "preload");
-    const preload = lua.getTop();
-
-    var router: Router = .empty;
-    defer router.deinit(gpa);
-
-    const ctx: LuaContext = .{ .gpa = gpa, .io = io, .site_path = path, .router = &router };
-    lua.pushLightUserdata(@constCast(&ctx));
-
-    lua.pushCClosure(luaopen_twig, 1);
-    lua.setField(preload, "twig");
-
-    try lua.loadBuffer(etlua, "@etlua.lua");
-    lua.setField(preload, "etlua");
-
-    // The script was loaded from the configured site path by listen().
-    lua.loadBuffer(lua_script_compiled, "@main.lua") catch |err| {
-        log.err("Lua ({t}) error: {s}\n{s}", .{ err, lua.toLString(-1), lua_script });
-        lua.pop(1);
-        return err;
-    };
-
-    lua.pcall(0, 0, 0) catch |err| {
-        log.err("Lua ({t}) error: {s}", .{ err, lua.toLString(-1) });
-        lua.pop(1);
-        return err;
-    };
-
-    log.info("lua setup succeded", .{});
+    var worker: WorkerSite = .{ .active = try LuaSite.create(io, gpa, site, site.initial_script) };
+    defer worker.active.destroy();
 
     while (true) {
         const stream = work_queue.getOne(io) catch |err| switch (err) {
@@ -317,7 +280,7 @@ fn workerInner(
         var writer = stream.writer(io, write_buf);
         const out = &writer.interface;
 
-        try handleConnection(io, arena, lua, &router, in, out);
+        try handleConnection(io, arena, site, &worker, in, out);
 
         if (!arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 })) {
             log.warn("arena failed to reset", .{});
@@ -325,7 +288,118 @@ fn workerInner(
     }
 }
 
-fn handleConnection(io: Io, arena: Allocator, lua: zlua.State, router: *const Router, in: *Io.Reader, out: *Io.Writer) !void {
+const WorkerSite = struct {
+    active: *LuaSite,
+    revision: usize = 0,
+
+    fn refresh(self: *WorkerSite, site: *const Site) Io.Cancelable!void {
+        const revision = site.revision.load(.acquire);
+        if (revision == self.revision) return;
+
+        const replacement = LuaSite.create(self.active.ctx.io, self.active.ctx.gpa, site, null) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            self.revision = revision;
+            log.warn("Keeping the previous Lua site after reload failed: {t}", .{err});
+            return;
+        };
+        self.active.destroy();
+        self.active = replacement;
+        self.revision = revision;
+    }
+};
+
+fn loadMain(io: Io, gpa: Allocator, lua: *const zlua.State, site: *const Site) !void {
+    const source = Io.Dir.cwd().readFileAlloc(io, site.main_path, gpa, .limited(4 * 1024 * 1024)) catch |err| {
+        if (err != error.Canceled) log.warn("Could not read {s}: {t}", .{ site.main_path, err });
+        return err;
+    };
+    defer gpa.free(source);
+
+    lua.loadBuffer(source, site.chunk_name) catch |err| {
+        log.warn("Could not load {s}: {s}", .{ site.main_path, luaErrorMessage(lua) });
+        return err;
+    };
+}
+
+fn luaErrorMessage(lua: *const zlua.State) []const u8 {
+    if (lua.getTop() == 0) return "no error message";
+    return switch (lua.typeOf(-1)) {
+        .string => lua.toLString(-1),
+        else => |kind| @tagName(kind),
+    };
+}
+
+const LuaSite = struct {
+    lua: zlua.State,
+    router: Router = .empty,
+    ctx: LuaContext,
+
+    fn create(io: Io, gpa: Allocator, site: *const Site, compiled: ?[]const u8) !*LuaSite {
+        const self = try gpa.create(LuaSite);
+        errdefer gpa.destroy(self);
+        self.* = .{
+            .lua = .{ .gpa = gpa },
+            .ctx = .{ .gpa = gpa, .io = io, .site_path = site.path, .router = &self.router },
+        };
+
+        const lua = &self.lua;
+        try lua.new(0);
+        errdefer {
+            lua.close();
+            self.router.deinit(gpa);
+        }
+        lua.openLibs();
+
+        lua.loadBuffer(lsx_runtime, "@lsx-runtime") catch |err| {
+            log.err("Failed to load LSX runtime {t}: {s}", .{ err, lua.toLString(-1) });
+            return err;
+        };
+        lua.pcall(0, 0, 0) catch |err| {
+            log.err("Failed to initialize LSX runtime {t}: {s}", .{ err, lua.toLString(-1) });
+            return err;
+        };
+
+        _ = lua.getGlobal("package");
+        _ = lua.getField(-1, "preload");
+        const preload = lua.getTop();
+
+        lua.pushLightUserdata(&self.ctx);
+        lua.pushCClosure(luaopen_twig, 1);
+        lua.setField(preload, "twig");
+
+        try lua.loadBuffer(etlua, "@etlua.lua");
+        lua.setField(preload, "etlua");
+        lua.pop(2);
+
+        if (compiled) |script| {
+            try lua.loadBuffer(script, site.chunk_name);
+        } else {
+            try loadMain(io, gpa, lua, site);
+        }
+        lua.pcall(0, 0, 0) catch |err| {
+            log.warn("Could not execute {s}: {s}", .{ site.main_path, luaErrorMessage(lua) });
+            return err;
+        };
+
+        return self;
+    }
+
+    fn destroy(self: *LuaSite) void {
+        const gpa = self.ctx.gpa;
+        self.lua.close();
+        self.router.deinit(gpa);
+        gpa.destroy(self);
+    }
+};
+
+fn handleConnection(
+    io: Io,
+    arena: Allocator,
+    site: *const Site,
+    worker: *WorkerSite,
+    in: *Io.Reader,
+    out: *Io.Writer,
+) !void {
     var s = std.http.Server.init(in, out);
 
     var keep_alive: bool = true;
@@ -364,7 +438,11 @@ fn handleConnection(io: Io, arena: Allocator, lua: zlua.State, router: *const Ro
             },
         };
         keep_alive = req.head.keep_alive;
-        log.debug("recieved req", .{});
+        log.debug("received request", .{});
+
+        try worker.refresh(site);
+        const lua = worker.active.lua;
+        const router = &worker.active.router;
 
         var params: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
         if (try router.findHandler(
@@ -413,7 +491,10 @@ fn handleConnection(io: Io, arena: Allocator, lua: zlua.State, router: *const Ro
 
             assert(lua_stack_count == lua.getTop());
         } else {
-            log.err("COULDNT FIND HANDLER for '{s}'", .{req.head.target});
+            try req.respond(not_found, .{
+                .status = .not_found,
+                .extra_headers = &.{.{ .name = "Content-Type", .value = "text/html; charset=utf-8" }},
+            });
         }
     }
 }
@@ -519,13 +600,14 @@ fn twig_static(s: ?*zlua.LuaState) callconv(.c) c_int {
     }) catch |err| {
         lua.Lerror("failed to allocate static route: %s", .{@errorName(err).ptr});
     };
-    defer ctx.gpa.free(route);
-
     lua.pushLightUserdata(ctx);
     _ = lua.pushLString(directory);
     lua.pushCClosure(twig_serve_static, 2);
     const handler = lua.ref(zlua.REGISTRYINDEX);
-    ctx.router.addRoute(ctx.gpa, route, handler, .GET) catch |err| {
+    const registered = ctx.router.addRoute(ctx.gpa, route, handler, .GET);
+    ctx.gpa.free(route);
+    registered catch |err| {
+        lua.unref(zlua.REGISTRYINDEX, handler);
         lua.Lerror("failed to register static route: %s", .{@errorName(err).ptr});
     };
     return 0;

@@ -2,7 +2,7 @@
     .name = .blog,
     .version = "0.0.0",
     .fingerprint = 0xc015514302e65a8c,
-    .minimum_zig_version = "0.16.0-dev.3142+5ccfeb926",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .md4c = .{
             .url = "git+https://github.com/mity/md4c.git#481fbfbdf72daab2912380d62bb5f2187d438408",
@@ -25,9 +25,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "include",
         "src",
-        // For example...
-        //"LICENSE",
-        //"README.md",
     },
 }

@@ -1,10 +1,6 @@
 const std = @import("std");
-const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const http = @import("http.zig");
-
 const Method = std.http.Method;
-const assert = std.debug.assert;
 const log = std.log.scoped(.router);
 const zlua = @import("zlua");
 
@@ -29,9 +25,9 @@ pub const Router = struct {
         root = 0,
         _,
         fn increase(self: NodeId) NodeId {
-            var n: u32 = @intFromEnum(self);
+            var n: u32 = @backingInt(self);
             n += 1;
-            return @enumFromInt(n);
+            return @fromBackingInt(@intCast(n));
         }
     };
 
@@ -59,8 +55,7 @@ pub const Router = struct {
     }
 
     pub fn addRoute(self: *Self, gpa: Allocator, path: []const u8, handler: RouteHandler, method: Method) !void {
-        assert(path.len >= 1);
-        assert(path[0] == '/');
+        if (path.len == 0 or path[0] != '/') return error.InvalidRoutePath;
 
         // create root node
         const gop = try self.nodes.getOrPut(gpa, .root);
@@ -122,6 +117,7 @@ pub const Router = struct {
         method: Method,
         params: *Params,
     ) !?RouteHandler {
+        if (self.nodes.count() == 0) return null;
         var node: NodeId = .root;
         var parts = std.mem.tokenizeSequence(u8, path, "/");
 

@@ -31,6 +31,7 @@ pub fn detectContentType(filename: []const u8, opening_bytes: []const u8) []cons
     if (std.mem.endsWith(u8, filename, ".css")) return "text/css";
     if (std.mem.endsWith(u8, filename, ".xml")) return "text/xml";
     if (std.mem.endsWith(u8, filename, ".svg")) return "image/svg+xml";
+    if (std.mem.endsWith(u8, filename, ".jpg") or std.mem.endsWith(u8, filename, ".jpeg")) return "image/jpeg";
     if (std.mem.endsWith(u8, filename, ".js")) return "text/javascript";
 
     // Minimal content sniffing fallback. Go's http.DetectContentType is more
@@ -119,6 +120,7 @@ fn trimLeadingSlashes(path: []const u8) []const u8 {
 test "content type by extension" {
     try std.testing.expectEqualStrings("text/lsx", detectContentType("index.lsx", ""));
     try std.testing.expectEqualStrings("image/svg+xml", detectContentType("github.svg", ""));
+    try std.testing.expectEqualStrings("image/jpeg", detectContentType("ridgeline.jpg", ""));
 }
 
 test "resolve index path" {

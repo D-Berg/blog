@@ -1,0 +1,105 @@
+:root {
+    color-scheme: light;
+    --paper: #f5f3e9;
+    --ink: #1d352f;
+    --muted: #53635a;
+    --line: #bfc7b9;
+    --serif: Georgia, "Times New Roman", serif;
+    font-family: system-ui, sans-serif;
+    background: var(--paper);
+    color: var(--ink);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; }
+a { color: inherit; text-underline-offset: 0.25em; }
+a:focus-visible { outline: 2px solid #446f60; outline-offset: 5px; }
+img { display: block; max-width: 100%; height: auto; }
+.wrap { width: min(100% - 3rem, 78rem); margin-inline: auto; }
+
+.masthead, .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 1rem 2rem;
+    padding-block: 1.4rem;
+}
+
+.masthead { border-bottom: 1px solid var(--line); }
+.wordmark { font: bold 1.4rem var(--serif); text-decoration: none; }
+.masthead nav { display: flex; gap: clamp(1rem, 3vw, 2.5rem); }
+.masthead nav a { font-size: 0.9rem; font-weight: 650; text-decoration: none; }
+.masthead nav a:hover, .masthead [aria-current="page"] { text-decoration: underline; }
+
+.hero {
+    display: grid;
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+    align-items: center;
+    gap: clamp(2rem, 6vw, 6rem);
+    padding-block: clamp(3rem, 8vw, 7rem);
+}
+
+.eyebrow {
+    margin: 0 0 1.3rem;
+    color: var(--muted);
+    font-size: 0.875rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+}
+
+h1, h2, h3 { font-family: var(--serif); font-weight: 400; }
+.hero h1 {
+    margin: 0;
+    font-size: clamp(4.25rem, 9vw, 9rem);
+    line-height: 0.91;
+    letter-spacing: -0.075em;
+}
+
+.lede { max-width: 28ch; font-size: clamp(1.125rem, 2vw, 1.4rem); line-height: 1.55; }
+.button {
+    display: inline-block;
+    margin-top: 0.5rem;
+    padding: 0.75rem 1.1rem;
+    border: 1px solid var(--ink);
+    text-decoration: none;
+    font-size: 0.9rem;
+    font-weight: 650;
+}
+
+.button:hover { background: var(--ink); color: var(--paper); }
+.hero-figure { margin: 0; }
+.hero-figure img { width: 100%; aspect-ratio: 3 / 2; object-fit: cover; background: #a2afb1; }
+figcaption { display: flex; justify-content: space-between; gap: 1rem; margin-top: 0.7rem; color: var(--muted); font-size: 0.875rem; }
+
+.dispatches { display: grid; grid-template-columns: 0.85fr 1.15fr; gap: clamp(2rem, 6vw, 6rem); border-top: 1px solid var(--line); padding-block: 2.5rem 4rem; }
+.dispatches h2 { margin: 0; font-size: clamp(2.1rem, 4vw, 3.5rem); line-height: 1.08; letter-spacing: -0.045em; }
+.entries { list-style: none; margin: 0; padding: 0; }
+.entries li + li { border-top: 1px solid var(--line); }
+.entry { display: grid; grid-template-columns: 7rem 1fr; gap: 1.3rem; padding-block: 1.1rem; text-decoration: none; }
+.entry:hover h3 { text-decoration: underline; text-underline-offset: 0.18em; }
+.entry-meta { display: grid; align-content: start; gap: 0.2rem; font-size: 0.875rem; color: var(--muted); }
+.entry h3 { margin: 0; font-size: clamp(1.35rem, 2.3vw, 1.85rem); line-height: 1.15; }
+.entry p { margin: 0.4rem 0 0; color: var(--muted); line-height: 1.5; }
+
+.story { max-width: 48rem; margin: auto; padding-block: clamp(3rem, 8vw, 6rem); }
+.story h1 { margin: 0; max-width: 15ch; font-size: clamp(3.1rem, 8vw, 6.5rem); line-height: 0.98; letter-spacing: -0.065em; }
+.story .lede { max-width: 43ch; }
+.back { display: inline-block; margin-bottom: 2.2rem; font-size: 0.9rem; font-weight: 650; }
+.story-image { width: 100%; margin-block: 2rem; }
+.prose { max-width: 58ch; font: 1.2rem/1.75 var(--serif); }
+
+.footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 0.875rem; }
+
+@media (max-width: 50rem) {
+    .hero, .dispatches { grid-template-columns: 1fr; }
+    .hero h1 { font-size: clamp(4rem, 13vw, 7rem); }
+    .dispatches { gap: 1.3rem; }
+}
+
+@media (max-width: 32rem) {
+    .wrap { width: calc(100% - 2rem); }
+    .entry { grid-template-columns: 1fr; gap: 0.5rem; }
+    .entry-meta { display: flex; gap: 0.75rem; }
+}

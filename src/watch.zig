@@ -1,128 +1,156 @@
 const std = @import("std");
-const builtin = @import("builtin");
-
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const Watcher = @This();
 
-backend: Backend,
+pub const Revision = std.atomic.Value(usize);
 
-/// User supplied Event Queue which the watcher sends
-/// events to of file events.
-pub const EventQueue = std.Io.Queue(Event);
+path: []const u8,
+snapshot: Snapshot,
 
-const Event = union(enum) {
-    changed,
-    renamed,
-};
-
-pub fn init(self: *Watcher, io: std.Io, event_queue: *EventQueue) !void {
-    try self.backend.init(io, event_queue);
+pub fn init(io: Io, gpa: Allocator, path: []const u8) !Watcher {
+    return .{ .path = path, .snapshot = try Snapshot.read(io, gpa, path) };
 }
 
-pub fn deinit(self: *Watcher, io: std.Io) void {
-    self.backend.deinit(io);
+pub fn deinit(self: *Watcher) void {
+    self.snapshot.deinit();
 }
 
-pub fn watch(self: *const Watcher, path: []const u8) !void {
-    self.backend.watch(path);
-}
-
-const Backend = union(enum) {
-    macos: MacOsBackend,
-    linux: LinuxBackend,
-
-    fn init(self: *Backend, io: std.Io, eq: *EventQueue) !void {
-        switch (builtin.os.tag) {
-            .macos => {
-                self.macos = undefined;
-                try self.macos.init(io, eq);
-            },
-            .linux => comptime unreachable, // TODO: implement
-            else => comptime unreachable,
-        }
-    }
-
-    fn deinit(self: *Backend, io: std.Io) void {
-        switch (self.*) {
-            .macos => |*m| m.deinit(io),
-            .linux => @panic("UNIMPLEMENTED"),
-        }
-    }
-
-    fn watch(self: *const Backend, path: []const u8) !void {
-        _ = self;
-        _ = path;
-    }
-};
-
-const MacOsBackend = struct {
-    kq: std.c.fd_t,
-    thread: std.Io.Future((std.Io.Cancelable || std.Io.QueueClosedError)!void),
-
-    loop_should_end: std.Io.Event,
-    loop_is_stopped: std.Io.Event,
-
-    fn init(self: *MacOsBackend, io: std.Io, eq: *EventQueue) !void {
-        const rc = std.c.kqueue();
-        if (rc == -1) switch (std.posix.errno(rc)) {
-            .NFILE => return error.ENFILE,
-            .MFILE => return error.EMFILE,
-            .NOMEM => return error.ENOMEM,
-            // TODO: add rest of errors from man page
-            else => return error.Unknown,
+pub fn run(self: *Watcher, io: Io, revision: *Revision) Io.Cancelable!void {
+    var last_error: ?anyerror = null;
+    while (true) {
+        try io.sleep(.fromMilliseconds(250), .awake);
+        const changed = self.scan(io) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            if (last_error == null or last_error.? != err) {
+                std.log.warn("Could not scan {s} for changes: {t}", .{ self.path, err });
+            }
+            last_error = err;
+            continue;
         };
-        self.loop_should_end = .unset;
-        self.loop_is_stopped = .unset;
+        last_error = null;
+        if (changed) _ = revision.fetchAdd(1, .release);
+    }
+}
 
-        self.kq = rc;
-        self.thread = try io.concurrent(loop, .{ self, io, eq });
+fn scan(self: *Watcher, io: Io) !bool {
+    var next = try Snapshot.read(io, self.snapshot.arena.child_allocator, self.path);
+    if (self.snapshot.eql(&next)) {
+        next.deinit();
+        return false;
     }
 
-    fn deinit(self: *MacOsBackend, io: std.Io) void {
-        self.loop_should_end.set(io);
-        self.thread.cancel(io) catch {};
-        std.debug.print("waiting for loop to finnish\n", .{});
-        self.loop_is_stopped.wait(io) catch {};
-        std.debug.print("loop finished\n", .{});
-        _ = std.c.close(self.kq);
-    }
+    self.snapshot.deinit();
+    self.snapshot = next;
+    return true;
+}
 
-    fn loop(
-        self: *MacOsBackend,
-        io: std.Io,
-        event_queue: *EventQueue,
-    ) (std.Io.Cancelable || std.Io.QueueClosedError)!void {
-        defer std.debug.print("goodbye looop\n", .{});
-        defer self.loop_is_stopped.set(io);
+const Signature = struct {
+    inode: Io.File.INode,
+    kind: Io.File.Kind,
+    size: u64,
+    mtime: Io.Timestamp,
+    ctime: Io.Timestamp,
 
-        while (!self.loop_should_end.isSet()) {
-            std.debug.print("sending event\n", .{});
-            try event_queue.putOne(io, .changed);
-            try io.sleep(.fromSeconds(1), .real);
-        }
+    fn fromStat(stat: Io.File.Stat) Signature {
+        return .{
+            .inode = stat.inode,
+            .kind = stat.kind,
+            .size = stat.size,
+            .mtime = stat.mtime,
+            .ctime = stat.ctime,
+        };
     }
 };
 
-const LinuxBackend = struct {};
+const Snapshot = struct {
+    arena: std.heap.ArenaAllocator,
+    paths: std.StringHashMapUnmanaged(Signature) = .empty,
 
-test Watcher {
-    const io = std.testing.io;
-    var event_buf: [1024]Event = undefined;
-    var event_queue: EventQueue = .init(&event_buf);
+    fn read(io: Io, gpa: Allocator, path: []const u8) !Snapshot {
+        var snapshot: Snapshot = .{ .arena = .init(gpa) };
+        errdefer snapshot.deinit();
 
-    // need stable pointer
-    var watcher: Watcher = undefined;
-    try watcher.init(io, &event_queue);
-    defer watcher.deinit(io);
+        const dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return snapshot,
+            else => return err,
+        };
+        defer dir.close(io);
 
-    std.debug.print("WAITING FOR EVENT\n", .{});
-    var count: usize = 0;
-    while (event_queue.getOne(io)) |event| {
-        if (count == 4) break;
-        std.debug.print("GOT EVENT {t}\n", .{event});
-        count += 1;
-    } else |_| {
-        std.debug.print("GOT ERROR IN QUEUE\n", .{});
+        try snapshot.paths.put(snapshot.arena.allocator(), ".", .fromStat(try dir.stat(io)));
+        var relative: std.ArrayList(u8) = .empty;
+        defer relative.deinit(gpa);
+        try snapshot.readDir(io, gpa, dir, &relative);
+        return snapshot;
     }
 
-    std.debug.print("GOODBYE\n", .{});
+    fn readDir(self: *Snapshot, io: Io, gpa: Allocator, dir: Io.Dir, relative: *std.ArrayList(u8)) !void {
+        const arena = self.arena.allocator();
+        var entries = dir.iterate();
+        while (try entries.next(io)) |entry| {
+            if (std.mem.eql(u8, entry.name, ".git")) continue;
+            const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+
+            const parent_len = relative.items.len;
+            defer relative.shrinkRetainingCapacity(parent_len);
+            if (parent_len > 0) try relative.append(gpa, '/');
+            try relative.appendSlice(gpa, entry.name);
+            try self.paths.put(arena, try arena.dupe(u8, relative.items), .fromStat(stat));
+
+            if (stat.kind == .directory) {
+                const child = dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+                    else => return err,
+                };
+                defer child.close(io);
+                try self.readDir(io, gpa, child, relative);
+            }
+        }
+    }
+
+    fn deinit(self: *Snapshot) void {
+        self.arena.deinit();
+    }
+
+    fn eql(self: *const Snapshot, other: *const Snapshot) bool {
+        if (self.paths.count() != other.paths.count()) return false;
+        var entries = self.paths.iterator();
+        while (entries.next()) |entry| {
+            const signature = other.paths.get(entry.key_ptr.*) orelse return false;
+            if (!std.meta.eql(entry.value_ptr.*, signature)) return false;
+        }
+        return true;
+    }
+};
+
+test "watch detects nested edits, atomic saves, and deletion" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(gpa, &.{ std.testing.TmpDir.parent_dir_path, &tmp.sub_path });
+    defer gpa.free(path);
+
+    var watcher = try Watcher.init(io, gpa, path);
+    defer watcher.deinit();
+    try std.testing.expect(!try watcher.scan(io));
+
+    try tmp.dir.createDirPath(io, "templates");
+    try tmp.dir.writeFile(io, .{ .sub_path = "templates/page.lsx", .data = "original" });
+    try std.testing.expect(try watcher.scan(io));
+    try std.testing.expect(!try watcher.scan(io));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "templates/page.lsx", .data = "edited" });
+    try std.testing.expect(try watcher.scan(io));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "templates/page.tmp", .data = "edited" });
+    try tmp.dir.rename("templates/page.tmp", tmp.dir, "templates/page.lsx", io);
+    try std.testing.expect(try watcher.scan(io));
+
+    try tmp.dir.deleteFile(io, "templates/page.lsx");
+    try std.testing.expect(try watcher.scan(io));
+    try std.testing.expect(!try watcher.scan(io));
 }

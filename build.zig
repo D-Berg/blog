@@ -44,10 +44,8 @@ pub fn build(b: *std.Build) !void {
     const run_cmd = b.addRunArtifact(exe);
 
     run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
 
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
 
@@ -113,6 +111,9 @@ fn makeModule(
     });
 
     const md4c_dep = b.dependency("md4c", .{});
+
+
+
     const md4c_h = b.addTranslateC(.{
         .root_source_file = b.path("include/c.h"),
         .target = target,
@@ -120,7 +121,7 @@ fn makeModule(
     });
     md4c_h.addIncludePath(md4c_dep.path("src"));
 
-    const md4c_mod = b.addModule("md4c", .{
+    const md4c_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
         .link_libc = true,

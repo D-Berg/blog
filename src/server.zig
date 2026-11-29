@@ -623,7 +623,7 @@ fn twig_render_lsx(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.setTable(-3);
     lua.pop(2);
 
-    const chunk_name = arena.dupeZ(u8, filename) catch {
+    const chunk_name = arena.dupeSentinel(u8, filename, 0) catch {
         _ = lua.pushString("could not allocate LSX chunk name");
         return 1;
     };

@@ -36,7 +36,7 @@ const Context = struct {
 var n_reqs: usize = 0;
 pub fn main(init: std.process.Init) !void {
     log.info("version: {f}", .{build_options.version});
-    defer if (builtin.mode == .Debug) {
+    defer if (builtin.mode == .debug) {
         log.info("All resources shut down, goodbye", .{});
     };
 

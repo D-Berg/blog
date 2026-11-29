@@ -72,6 +72,7 @@ return <><!DOCTYPE html>
     <meta name="description" content="A fictional Pacific Northwest field journal." />
     <title>{ title }</title>
     <link rel="stylesheet" href="/assets/journal.css" />
+    { require("twig").datastar() }
 </head>
 <body>
     <header class="masthead wrap">

@@ -23,18 +23,20 @@ pub fn main(init: std.process.Init) !void {
     defer args_it.deinit();
     _ = args_it.next();
     var path: ?[]const u8 = null;
-    var watch = false;
+    var options: server.ListenOptions = .{};
     var parse_options = true;
     while (args_it.next()) |arg| {
         if (parse_options and std.mem.eql(u8, arg, "--")) {
             parse_options = false;
         } else if (parse_options and std.mem.eql(u8, arg, "--watch")) {
-            watch = true;
+            options.watch = true;
+        } else if (parse_options and std.mem.eql(u8, arg, "--debug")) {
+            options.debug = true;
         } else if (parse_options and (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))) {
-            std.debug.print("Usage: blog [--watch] [site-directory]\n", .{});
+            std.debug.print("Usage: blog [--watch] [--debug] [site-directory]\n", .{});
             return;
         } else if (path != null or (parse_options and std.mem.startsWith(u8, arg, "-"))) {
-            log.err("Unexpected argument '{s}'. Usage: blog [--watch] [site-directory]", .{arg});
+            log.err("Unexpected argument '{s}'. Usage: blog [--watch] [--debug] [site-directory]", .{arg});
             return error.InvalidArgument;
         } else {
             path = arg;
@@ -46,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
     zalloc.io = io;
 
     log.info("version: {f}", .{build_options.version});
-    try server.listen(io, gpa, arena, path orelse ".", watch);
+    try server.listen(io, gpa, arena, path orelse ".", options);
 }
 
 test "all" {

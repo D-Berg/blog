@@ -4,7 +4,7 @@ A Zig web server with Lua routes, LSX templates, and static file serving.
 
 ## Build and run
 
-Use Zig 0.17.1 and check out `zlua` alongside this repository at `../zlua`. The Nix development shell provides Zig and ZLS.
+Use Zig 0.17.1 and check out `zlua` alongside this repository at `../zlua`. The Nix development shell provides Zig, ZLS, and LuaLS.
 
 ```sh
 nix develop
@@ -15,12 +15,18 @@ zig build run -- examples/simple
 
 The simple example listens on port 6969. A site needs a `main.lua` entry point. Its optional `config.lua` can set `address` and `port`, which default to `127.0.0.1:8000`.
 
+## Lua editor support
+
+Open the repository root in an editor configured for LuaLS. The root `.luarc.json` loads the Twig definitions so `require("twig")` resolves in Lua files and route handlers get request and response types.
+
+For a site in a separate workspace, copy [the Twig definitions](types/twig.d.lua) into the site's `types/` directory and add `"./types"` to `workspace.library` in its `.luarc.json`. Twig provides the actual module when it runs the site.
+
 ## Twig demo sites
 
 | Demo | What it shows | Local address |
 | --- | --- | --- |
 | The Long Way | A field journal with an article index, individual dispatches, and a locally served cover photo | `http://127.0.0.1:6970` |
-| Common Kiln | A ceramics studio with a server-rendered schedule, format filters, and class details | `http://127.0.0.1:6971` |
+| Common Kiln | A ceramics studio with a filterable schedule and a booking form that shows validation and redirects | `http://127.0.0.1:6971` |
 | Interline | An interactive departures board with a live station simulation streamed from Twig | `http://127.0.0.1:6972` |
 | Flask-style routing | Hello World, a URL parameter, GET and POST on the same URL, and a deliberate Lua error | `http://127.0.0.1:6973` |
 | Flask-style templates | An LSX greeting, static CSS, and a deliberate missing-template error | `http://127.0.0.1:6974` |
@@ -37,6 +43,33 @@ zig build run -- --debug examples/flask_templates
 
 The two Flask-style demos adapt the routing, HTTP methods, templates, and static-file examples to Lua and LSX. [Flask quickstart](https://flask.palletsprojects.com/en/stable/quickstart/)
 
+## Lua requests and responses
+
+A handler receives a request table with `method`, `path`, `params`, `query`, `headers`, `body`, and `form`. The path omits the query string. Route captures keep their URL encoding. Query values and URL-encoded form fields decode percent escapes and convert `+` to a space. Header names are lowercase. If a query field, form field, or header appears more than once, its last value wins.
+
+Twig reads up to 1 MiB of raw request body, including chunked bodies, and gives the body reader ten seconds. It returns `413` for larger bodies and `408` if reading the body times out. The `form` table is populated for `application/x-www-form-urlencoded` requests.
+
+Handlers can return a string or a table with optional `status`, `body`, and `headers` fields. The status defaults to `200`. Use an array of strings for a response header that needs multiple values, such as `Set-Cookie`.
+
+```lua
+twig.post("/contact", function(request)
+    if not request.form.email or request.form.email == "" then
+        return {
+            status = 422,
+            body = "An email address is required.",
+            headers = { ["Content-Type"] = "text/plain; charset=utf-8" },
+        }
+    end
+    return { status = 303, headers = { Location = "/contact?submitted=1" } }
+end)
+```
+
+Twig tries literal path segments before parameters and wildcards, then checks the method on the best matching path. An explicit `HEAD` route takes precedence over the `GET` fallback. A method mismatch returns `405` with `Allow`. Missing routes and static files return `404`.
+
+## LSX interpolation
+
+LSX escapes interpolated strings in text and quoted HTML attributes. Pass trusted markup to `twig.raw(html)` when you want to insert it as a child, including markup returned by another `twig.render` call. Use trusted values for executable attributes, script and style content, and URL schemes.
+
 ## Debug request errors
 
 `--debug` enables file watching and shows a read-only Lua traceback in the browser when a handler or LSX template fails. Try `/error` in the routing demo or `/template-error` in the templates demo. Twig returns HTTP 500 and continues serving requests. With debug mode off, browsers receive a generic 500 page and the error goes to the server log. Failures after a response stream starts also go to the server log. [Flask debugging guide](https://flask.palletsprojects.com/en/stable/debugging/)
@@ -46,14 +79,18 @@ The two Flask-style demos adapt the routing, HTTP methods, templates, and static
 Twig embeds Datastar v1.0.5 in the server binary and serves it at `/_twig/datastar-1.0.5.js`. Put the helper in your LSX template's `<head>`.
 
 ```lua
-{ require("twig").datastar() }
+local twig = require("twig")
+-- Inside the LSX <head>
+{ twig.raw(twig.datastar()) }
 ```
 
 The JavaScript and its license are vendored in `src/vendor/datastar`. The vendored bundle omits the upstream source-map reference. [Datastar v1.0.5](https://github.com/starfederation/datastar/releases/tag/v1.0.5)
 
+Use `twig.datastar_signals(request)` to read the decoded signal table from requests with `Datastar-Request: true`. Twig reads the `datastar` query field for GET, HEAD, and DELETE, or an `application/json` body for other methods. JSON objects and arrays become Lua tables, and JSON null becomes `twig.json_null`. The helper returns `nil` for ordinary requests and an empty table for Datastar requests without signals. Twig returns `400` for malformed signals.
+
 In Interline, choose **Ridge**, open **Summit Falls**, and track the train. Click **Run simulation** to watch the platform change in the timetable, journey panel, and service feed. You can stop or replay the stream, then switch lines or refresh the board to inspect the current simulated departures. Datastar keeps the tracking signal in the browser while Twig renders each update.
 
-The simulation returns `twig.datastar_stream(function(patch) ... end)` from a route. Each `patch(html)` call flushes an SSE event. Pass a second argument for a delay in milliseconds before sending that patch. Twig closes the stream when the callback returns. [Datastar SSE reference](https://data-star.dev/reference/sse_events)
+The simulation returns `twig.datastar_stream(function(patch) ... end)` from a route. Each `patch(html)` call flushes an SSE event. Pass a second argument for a delay in milliseconds before sending that patch. Twig closes the stream when the callback returns. While a stream is open it occupies one worker. By default, streams can use up to a quarter of the workers. Set `max_streams` in `config.lua` to change that limit. Twig keeps at least one worker available for ordinary requests and returns `503` with `Retry-After` when the stream limit is reached. [Datastar SSE reference](https://data-star.dev/reference/sse_events)
 
 ## Watch files during development
 
@@ -61,7 +98,7 @@ The simulation returns `twig.datastar_stream(function(patch) ... end)` from a ro
 zig build run -- --watch examples/simple
 ```
 
-On Linux and macOS, `--watch` scans the site directory every 250 ms, including nested directories. It detects edits, additions, replacements, and deletions. It skips `.git` directories and does not follow symlinks inside the site. Each HTTP worker reloads its Lua routes on its next request and keeps its previous Lua state if loading or running `main.lua` fails. Refresh the browser to see changes. Restart the server after changing the listener address or port in `config.lua`.
+On Linux and macOS, `--watch` scans the site directory every 250 ms, including nested directories. It detects edits, additions, replacements, and deletions. It skips `.git` directories and does not follow symlinks inside the site. Each HTTP worker reloads its Lua routes on its next request and keeps its previous Lua state if loading or running `main.lua` fails. Refresh the browser to see changes. Restart the server after changing settings in `config.lua`.
 
 ## Run under systemd
 

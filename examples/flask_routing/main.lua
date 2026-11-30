@@ -30,6 +30,7 @@ twig.get("/user/:username", function(request)
     return "<!doctype html><title>User profile</title><h1>User " .. username .. "</h1>"
 end)
 
+---@return string
 local function buildGreeting()
     error("This greeting failed on purpose.")
 end

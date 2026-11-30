@@ -1,9 +1,7 @@
 local twig = require("twig")
 
 local function greeting(name)
-    -- LSX renders interpolated strings as HTML. Escape the route input first.
-    local escaped = name:gsub("[&<>]", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;" })
-    return twig.render("templates/hello.lsx", { name = escaped })
+    return twig.render("templates/hello.lsx", { name = name })
 end
 
 twig.static("/static", "static")

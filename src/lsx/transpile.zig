@@ -590,10 +590,12 @@ pub const Transpiler = struct {
                 // `{ expr }` emits the Lua expression directly.
                 const name = try self.expectTagOrAttName();
                 var value: []const u8 = "true";
+                var literal = false;
                 if (std.mem.eql(u8, try self.peekToken(), "=")) {
                     _ = try self.nextToken();
                     if (isString(try self.peekToken())) {
                         value = try self.nextToken();
+                        literal = true;
                     } else if (std.mem.eql(u8, try self.peekToken(), "{")) {
                         _ = try self.nextToken();
                         const exp_start = self.cur;
@@ -603,7 +605,7 @@ pub const Transpiler = struct {
                         value = std.mem.trim(u8, self.source[exp_start..exp_end], " \t\r\n");
                     }
                 }
-                try attrs.append(self.allocator, .{ .name = name, .value = value });
+                try attrs.append(self.allocator, .{ .name = name, .value = value, .literal = literal });
             }
             const custom = tag_name.len > 0 and tag_name[0] >= 'A' and tag_name[0] <= 'Z';
             // Capitalized names are component functions. Lowercase names are raw
@@ -628,9 +630,14 @@ pub const Transpiler = struct {
                     // Dashes, colons, and Lua keywords need bracket notation in
                     // generated Lua tables, e.g. ["data-id"] = value.
                     if (isKeyword(attr.name) or std.mem.indexOfScalar(u8, attr.name, '-') != null or std.mem.indexOfScalar(u8, attr.name, ':') != null) {
-                        try self.out.print(self.allocator, "[\"{s}\"] = {s},\n", .{ attr.name, attr.value });
+                        try self.out.print(self.allocator, "[\"{s}\"] = ", .{attr.name});
                     } else {
-                        try self.out.print(self.allocator, "{s} = {s},\n", .{ attr.name, attr.value });
+                        try self.out.print(self.allocator, "{s} = ", .{attr.name});
+                    }
+                    if (attr.literal and !custom) {
+                        try self.out.print(self.allocator, "bhp._literal_attr({s}),\n", .{attr.value});
+                    } else {
+                        try self.out.print(self.allocator, "{s},\n", .{attr.value});
                     }
                 }
                 try self.emitIndent(indent, 1);
@@ -848,7 +855,7 @@ pub const Transpiler = struct {
 
 // Temporary representation of an HTML attribute while parseTag is collecting
 // attributes before it emits the final Lua table.
-const TagAttribute = struct { name: []const u8, value: []const u8 };
+const TagAttribute = struct { name: []const u8, value: []const u8, literal: bool };
 
 // Operator tokens, ordered with longer/more-specific tokens first where needed.
 // The lexer tries these after identifiers, numbers, and strings.
@@ -936,7 +943,7 @@ test "transpile simple self-closing tag" {
     defer std.testing.allocator.free(got);
     try std.testing.expect(std.mem.indexOf(u8, got, "type = \"html\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, got, "name = \"div\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, got, "foo = \"bar\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "foo = bhp._literal_attr(\"bar\")") != null);
 }
 
 test "transpile nested text and expressions" {

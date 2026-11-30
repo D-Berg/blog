@@ -64,6 +64,15 @@ h1 { margin: 0; font-size: clamp(3.5rem, 8vw, 7.5rem); line-height: 0.88; font-w
 .class-info h2 { font-size: 1.5rem; }
 .class-info p:not(:last-child) { margin-bottom: 1.5rem; }
 
+.booking form { display: grid; gap: 0.5rem; margin-top: 1rem; }
+.booking label { font-weight: 700; }
+.booking input { width: 100%; padding: 0.65rem; border: 1px solid var(--line); background: white; color: var(--ink); font: inherit; }
+.booking input:focus-visible, .booking button:focus-visible { outline: 2px solid #6b4795; outline-offset: 3px; }
+.booking input[aria-invalid] { border-color: #9c263d; }
+.booking label:not(:first-child), .booking button { margin-top: 0.5rem; }
+.booking button { justify-self: start; border: 0; font: inherit; font-weight: 700; cursor: pointer; }
+.booking .form-error { margin: 0; color: #9c263d; }
+
 .footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 0.875rem; }
 
 @media (max-width: 42rem) {

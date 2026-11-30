@@ -73,7 +73,35 @@ for _, format in ipairs(formats) do
 end
 
 for _, class in ipairs(classes) do
-    twig.get("/class/" .. class.slug, function()
-        return twig.render("templates/studio.lsx", { class = class })
+    local path = "/class/" .. class.slug
+    twig.get(path, function(request)
+        return twig.render("templates/studio.lsx", {
+            class = class,
+            booked = request.query.booked == "1",
+        })
+    end)
+
+    twig.post(path .. "/book", function(request)
+        local name = (request.form.name or ""):match("^%s*(.-)%s*$")
+        local email = (request.form.email or ""):match("^%s*(.-)%s*$")
+        local errors = {}
+        local name_length = utf8.len(name)
+        if not name_length or name_length == 0 or name_length > 100 then
+            errors.name = "Enter a name of up to 100 characters."
+        end
+        if #email > 254 or not email:match("^[^%s@]+@[^%s@]+%.[^%s@]+$") then
+            errors.email = "Enter a valid email address."
+        end
+        if next(errors) then
+            return {
+                status = 422,
+                body = twig.render("templates/studio.lsx", {
+                    class = class,
+                    booking = { name = name_length and name_length <= 100 and name or "", email = #email <= 254 and email or "", errors = errors },
+                }),
+            }
+        end
+
+        return { status = 303, headers = { Location = path .. "?booked=1#booking" } }
     end)
 end

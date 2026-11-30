@@ -30,7 +30,7 @@ return <><!DOCTYPE html>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Daniel Berg</title>
     <link rel="stylesheet" href="style.css" />
-    { debug_script }
+    { require("twig").raw(debug_script) }
 </head>
 <body>
     <header class="header">

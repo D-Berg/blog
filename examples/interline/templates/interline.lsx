@@ -1,7 +1,8 @@
+local twig = require("twig")
 local props = ...
 
 local function fragmentAction(path, busy)
-    return "$_simulationBusy || " .. busy .. " || @get('" .. path .. "/' + $_phase + '.html')"
+    return "$_simulationBusy || " .. busy .. " || @get('" .. path .. "', {payload: {phase: $_phase}})"
 end
 
 local function boardAction(line)
@@ -127,7 +128,7 @@ return <><!DOCTYPE html>
     <meta name="description" content="An interactive sample departures board powered by Twig and Datastar." />
     <title>Interline | North Central departures</title>
     <link rel="stylesheet" href="/assets/interline.css" />
-    { require("twig").datastar() }
+    { twig.raw(twig.datastar()) }
 </head>
 <body data-signals="{_tracked: '', _selected: '', _line: 'all', _phase: 0, _boardBusy: false, _detailBusy: false, _simulationBusy: false}">
     <header class="masthead">

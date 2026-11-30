@@ -21,6 +21,7 @@
             packages = [
               pkgs.zig_0_17
               pkgs.zls_0_17
+              pkgs.lua-language-server
             ];
 
             shellHook = ''

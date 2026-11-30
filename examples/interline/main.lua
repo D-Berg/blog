@@ -61,9 +61,18 @@ local function render(mode, line, selected_id, phase)
     })
 end
 
-local function phaseFromPath(segment)
-    local phase = tonumber(segment:match("^(%d+)%.html$"))
-    return phase and phase <= #events and phase or 0
+local function fragment(request, mode, line, train)
+    local signals = twig.datastar_signals(request)
+    local legacy_phase = request.params.phase and request.params.phase:match("^(%d+)%.html$")
+    local raw_phase = signals and signals.phase or request.query.phase or legacy_phase
+    local phase = (type(raw_phase) == "number" or type(raw_phase) == "string") and math.tointeger(raw_phase)
+    phase = phase and phase >= 0 and phase <= #events and phase or 0
+
+    local html = render(mode, line, train, phase)
+    if signals then
+        return twig.datastar_stream(function(patch) patch(html) end)
+    end
+    return { body = html, headers = { ["Content-Type"] = "text/html; charset=utf-8" } }
 end
 
 twig.static("/assets", "static")
@@ -72,9 +81,11 @@ for _, line in ipairs(lines) do
     twig.get(line.href, function()
         return render("page", line, nil, 0)
     end)
-    twig.get("/fragments/board/" .. line.id .. "/:phase", function(self)
-        return render("board", line, nil, phaseFromPath(self.params.phase))
-    end)
+    local function board(request)
+        return fragment(request, "board", line)
+    end
+    twig.get("/fragments/board/" .. line.id, board)
+    twig.get("/fragments/board/" .. line.id .. "/:phase", board)
     twig.get("/simulation/" .. line.id .. "/:train", function(self)
         local selected = self.params.train:lower()
         return twig.datastar_stream(function(patch)
@@ -90,7 +101,9 @@ for _, train in ipairs(departures) do
     twig.get("/departure/" .. train.id, function()
         return render("page", lines[1], train.id, 0)
     end)
-    twig.get("/fragments/departure/" .. train.id .. "/:phase", function(self)
-        return render("detail", lines[1], train.id, phaseFromPath(self.params.phase))
-    end)
+    local function detail(request)
+        return fragment(request, "detail", lines[1], train.id)
+    end
+    twig.get("/fragments/departure/" .. train.id, detail)
+    twig.get("/fragments/departure/" .. train.id .. "/:phase", detail)
 end

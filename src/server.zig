@@ -7,7 +7,8 @@ const log = std.log;
 const zlua = @import("zlua");
 
 const http = @import("http.zig");
-const Router = http.Router;
+const router = @import("router.zig");
+const Router = router.Router;
 const lsx = @import("lsx.zig");
 const Watcher = @import("watch.zig");
 const error_page = @import("error_page.zig");
@@ -28,6 +29,7 @@ const Event = union(enum) {
 const Config = struct {
     addr: []const u8,
     port: u16,
+    max_streams: ?usize = null,
 };
 
 const Site = struct {
@@ -37,6 +39,7 @@ const Site = struct {
     initial_script: []const u8,
     debug: bool,
     revision: Watcher.Revision = .init(0),
+    streams: StreamBudget = .{},
 };
 
 pub const ListenOptions = struct {
@@ -118,6 +121,20 @@ pub fn listen(
             else => |kind| log.warn("Invalid port type of {t}, expected string or number", .{kind}),
         }
         lua.pop(1);
+
+        switch (lua.getField(lua_config, "max_streams")) {
+            .nil => {},
+            .number => {
+                const limit = lua.toInteger(-1);
+                if (lua.isInteger(-1) and limit >= 0 and limit <= std.math.maxInt(u32)) {
+                    config.max_streams = @intCast(limit);
+                } else {
+                    log.warn("max_streams must be a nonnegative integer, using default", .{});
+                }
+            },
+            else => log.warn("max_streams must be a nonnegative integer, using default", .{}),
+        }
+        lua.pop(1);
     }
 
     site.initial_script = main_lua_compiled_writer.written();
@@ -128,6 +145,7 @@ pub fn listen(
     const address = try net.IpAddress.parseIp4(config.addr, config.port);
 
     const n_workers = 4 * (std.Thread.getCpuCount() catch 1);
+    site.streams.limit = @min(config.max_streams orelse n_workers / 4, n_workers - 1);
 
     const queue_size = 65_546;
 
@@ -242,7 +260,7 @@ fn Worker(
     work_queue: *Io.Queue(Io.net.Stream),
     event_queue: *Io.Queue(Event),
     id: usize,
-    site: *const Site,
+    site: *Site,
     prepared: ?*LuaSite,
 ) Io.Cancelable!void {
     defer log.debug("worker({d}) shutdown", .{id});
@@ -264,7 +282,7 @@ fn workerInner(
     io: Io,
     gpa: Allocator,
     work_queue: *Io.Queue(Io.net.Stream),
-    site: *const Site,
+    site: *Site,
     prepared: ?*LuaSite,
 ) !void {
     var worker: ?WorkerSite = if (prepared) |lua_site| .{ .active = lua_site } else null;
@@ -272,8 +290,6 @@ fn workerInner(
 
     var arena_impl: std.heap.ArenaAllocator = .init(gpa);
     defer arena_impl.deinit();
-
-    const arena = arena_impl.allocator();
 
     var read_buf: [8192]u8 = undefined;
     var write_buf: [8192]u8 = undefined;
@@ -293,14 +309,10 @@ fn workerInner(
         var writer = stream.writer(io, &write_buf);
         const out = &writer.interface;
 
-        handleConnection(io, arena, site, &worker.?, in, out) catch |err| switch (err) {
+        handleConnection(io, &arena_impl, site, &worker.?, in, out) catch |err| switch (err) {
             error.WriteFailed => try io.checkCancel(),
             else => return err,
         };
-
-        if (!arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 })) {
-            log.warn("arena failed to reset", .{});
-        }
     }
 }
 
@@ -425,131 +437,198 @@ const LuaSite = struct {
 
 fn handleConnection(
     io: Io,
-    arena: Allocator,
-    site: *const Site,
+    arena_impl: *std.heap.ArenaAllocator,
+    site: *Site,
     worker: *WorkerSite,
     in: *Io.Reader,
     out: *Io.Writer,
 ) !void {
-    var s = std.http.Server.init(in, out);
+    var server = std.http.Server.init(in, out);
+    const arena = arena_impl.allocator();
 
-    var keep_alive: bool = true;
-    while (keep_alive) {
+    while (true) {
         try io.checkCancel();
-        log.debug("waiting to recieve req", .{});
+        defer _ = arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 });
 
-        const Sel = Io.Select(union(enum) {
-            req: std.http.Server.ReceiveHeadError!std.http.Server.Request,
+        const Select = Io.Select(union(enum) {
+            head: std.http.Server.ReceiveHeadError!std.http.Server.Request,
             timeout: Io.Cancelable!void,
         });
-
-        var buffer: [2]Sel.Union = undefined;
-        var sel = Sel.init(io, &buffer);
-        defer sel.cancelDiscard();
-
-        try sel.concurrent(.req, std.http.Server.receiveHead, .{&s});
-        try sel.concurrent(.timeout, Io.sleep, .{ io, Io.Duration.fromSeconds(5), Io.Clock.real });
-
-        const winner = try sel.await();
-
-        const req_or_err = switch (winner) {
-            .req => |req| req,
-            .timeout => {
-                log.info("req timeout", .{});
-                continue;
-            },
+        var results: [2]Select.Union = undefined;
+        var select = Select.init(io, &results);
+        var req = receive: {
+            defer select.cancelDiscard();
+            try select.concurrent(.head, std.http.Server.receiveHead, .{&server});
+            try select.concurrent(.timeout, Io.sleep, .{ io, .fromSeconds(5), .awake });
+            switch (try select.await()) {
+                .timeout => |result| {
+                    try result;
+                    return;
+                },
+                .head => |head| break :receive head catch |err| switch (err) {
+                    error.HttpConnectionClosing, error.ReadFailed => return,
+                    else => {
+                        log.debug("Failed to receive request head: {t}", .{err});
+                        return;
+                    },
+                },
+            }
         };
-        var req = req_or_err catch |err| switch (err) {
-            error.HttpConnectionClosing,
-            error.ReadFailed,
-            => return,
-            else => {
-                log.err("Failed to recieve head: {t}", .{err});
-                return;
-            },
-        };
-        keep_alive = req.head.keep_alive;
-        log.debug("received request", .{});
 
-        const target_path = if (std.mem.cutScalar(u8, req.head.target, '?')) |parts| parts[0] else req.head.target;
-        if ((req.head.method == .GET or req.head.method == .HEAD) and std.mem.eql(u8, target_path, datastar_path)) {
+        const request = http.Request.read(io, arena, &req) catch |err| {
+            try io.checkCancel();
+            const status: std.http.Status = switch (err) {
+                error.StreamTooLong => .payload_too_large,
+                error.HttpExpectationFailed => .expectation_failed,
+                error.BodyTimeout => .request_timeout,
+                error.InvalidBody, error.ReadFailed => .bad_request,
+                else => return err,
+            };
+            // The unread body belongs to this connection. Send a final response and close it.
+            req.head.expect = null;
+            try respondText(&req, status, false);
+            return;
+        };
+
+        if (try dispatch(io, arena, site, worker, &req, request)) return;
+        if (!req.head.keep_alive or server.reader.state != .ready) return;
+    }
+}
+
+fn dispatch(
+    io: Io,
+    arena: Allocator,
+    site: *Site,
+    worker: *WorkerSite,
+    req: *std.http.Server.Request,
+    request: http.Request,
+) !bool {
+    if (std.mem.eql(u8, request.path, datastar_path)) {
+        if (request.method == .GET or request.method == .HEAD) {
             try req.respond(datastar_bundle, .{
                 .extra_headers = &.{
                     .{ .name = "Content-Type", .value = "text/javascript; charset=utf-8" },
                     .{ .name = "Cache-Control", .value = "public, max-age=31536000, immutable" },
                 },
             });
-            continue;
-        }
-
-        try worker.refresh(site);
-        const lua = worker.active.lua;
-        const router = &worker.active.router;
-
-        var params: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-        if (try router.findHandler(
-            arena,
-            target_path,
-            req.head.method,
-            &params,
-        )) |handler| {
-            log.debug("found handler for {s}", .{req.head.target});
-
-            const lua_stack_count = lua.getTop();
-            defer lua.pop(lua.getTop() - lua_stack_count);
-            const traceback = pushTraceback(&lua, worker.active.ctx.traceback);
-
-            _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(handler));
-
-            lua.createTable(0, 1);
-            const lua_self = lua.getTop();
-
-            lua.createTable(0, params.count());
-            const lua_params = lua.getTop();
-
-            var params_it = params.iterator();
-            while (params_it.next()) |entry| {
-                log.debug("key = {s}, value = {s}", .{ entry.key_ptr.*, entry.value_ptr.* });
-                _ = lua.pushLString(entry.key_ptr.*);
-                _ = lua.pushLString(entry.value_ptr.*);
-                lua.setTable(lua_params);
-            }
-
-            lua.setField(lua_self, "params");
-
-            lua.pcall(1, 1, traceback) catch {
-                try io.checkCancel();
-                try error_page.respond(&req, target_path, worker.active.ctx.gpa, site.debug, luaErrorMessage(&lua));
-                continue;
-            };
-
-            if (lua.typeOf(-1) == .function) {
-                try respondDatastarStream(io, &req, &lua);
-                return;
-            }
-
-            switch (lua.typeOf(-1)) {
-                .string, .number => {},
-                else => {
-                    try error_page.respond(&req, target_path, worker.active.ctx.gpa, site.debug, "A Twig handler must return a response string or a stream callback.");
-                    continue;
-                },
-            }
-            const content = lua.toLString(lua.getTop());
-            log.debug("Handler responed with {s}", .{content});
-
-            const content_type = lsx.detectContentType(target_path, content);
-            try req.respond(content, .{
-                .extra_headers = &.{.{ .name = "Content-Type", .value = content_type }},
-            });
         } else {
+            try respondMethodNotAllowed(req, "GET, HEAD");
+        }
+        return false;
+    }
+
+    try worker.refresh(site);
+    const lua = &worker.active.lua;
+    var params: router.Params = .empty;
+    const match = try worker.active.router.findHandler(arena, request.path, request.method, &params);
+    const handler = switch (match) {
+        .handler => |handler| handler,
+        .not_found => {
             try req.respond(not_found, .{
                 .status = .not_found,
                 .extra_headers = &.{.{ .name = "Content-Type", .value = "text/html; charset=utf-8" }},
             });
+            return false;
+        },
+        .method_not_allowed => |methods| {
+            var allow: std.ArrayList(u8) = .empty;
+            var iter = methods.iterator();
+            while (iter.next()) |method| {
+                if (allow.items.len != 0) try allow.appendSlice(arena, ", ");
+                try allow.appendSlice(arena, @tagName(method));
+            }
+            try respondMethodNotAllowed(req, allow.items);
+            return false;
+        },
+    };
+
+    const stack = lua.getTop();
+    defer lua.pop(lua.getTop() - stack);
+    const traceback = pushTraceback(lua, worker.active.ctx.traceback);
+    _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(handler));
+    request.pushLua(arena, lua, params) catch |err| switch (err) {
+        error.InvalidEncoding, error.InvalidSignals => {
+            try respondText(req, .bad_request, true);
+            return false;
+        },
+        else => return err,
+    };
+
+    lua.pcall(1, 1, traceback) catch {
+        try io.checkCancel();
+        try error_page.respond(req, request.path, worker.active.ctx.gpa, site.debug, luaErrorMessage(lua));
+        return false;
+    };
+
+    if (lua.typeOf(-1) == .function) {
+        if (request.method == .HEAD) {
+            try req.respond("", .{
+                .extra_headers = &stream_headers,
+                .keep_alive = false,
+                .transfer_encoding = .chunked,
+            });
+            return true;
         }
+
+        if (!site.streams.acquire()) {
+            try req.respond("Datastar stream capacity reached", .{
+                .status = .service_unavailable,
+                .extra_headers = &.{.{ .name = "Retry-After", .value = "1" }},
+            });
+            return false;
+        }
+        defer _ = site.streams.active.fetchSub(1, .monotonic);
+        try respondDatastarStream(io, req, lua);
+        return true;
     }
+
+    const response = http.Response.fromLua(lua, arena, request.path) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            const message = try std.fmt.allocPrint(arena, "Invalid Twig handler response: {t}", .{err});
+            try error_page.respond(req, request.path, worker.active.ctx.gpa, site.debug, message);
+            return false;
+        },
+    };
+    try response.send(req);
+    return false;
 }
+
+fn respondText(req: *std.http.Server.Request, status: std.http.Status, keep_alive: bool) !void {
+    try req.respond(status.phrase().?, .{
+        .status = status,
+        .keep_alive = keep_alive,
+        .extra_headers = &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }},
+    });
+}
+
+fn respondMethodNotAllowed(req: *std.http.Server.Request, allow: []const u8) !void {
+    try req.respond("Method Not Allowed", .{
+        .status = .method_not_allowed,
+        .extra_headers = &.{
+            .{ .name = "Allow", .value = allow },
+            .{ .name = "Content-Type", .value = "text/plain; charset=utf-8" },
+        },
+    });
+}
+
+const StreamBudget = struct {
+    limit: usize = 0,
+    active: std.atomic.Value(usize) = .init(0),
+
+    fn acquire(self: *StreamBudget) bool {
+        var active = self.active.load(.monotonic);
+        while (active < self.limit) {
+            active = self.active.cmpxchgWeak(active, active + 1, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+};
+
+const stream_headers = [_]std.http.Header{
+    .{ .name = "Content-Type", .value = "text/event-stream; charset=utf-8" },
+    .{ .name = "Cache-Control", .value = "no-cache, no-transform" },
+};
 
 const DatastarStream = struct {
     io: Io,
@@ -592,10 +671,7 @@ fn respondDatastarStream(io: Io, req: *std.http.Server.Request, lua: *const zlua
     var buffer: [4096]u8 = undefined;
     var body = req.respondStreaming(&buffer, .{ .respond_options = .{
         .keep_alive = false,
-        .extra_headers = &.{
-            .{ .name = "Content-Type", .value = "text/event-stream; charset=utf-8" },
-            .{ .name = "Cache-Control", .value = "no-cache, no-transform" },
-        },
+        .extra_headers = &stream_headers,
     } }) catch return;
     body.flush() catch return;
 
@@ -661,7 +737,7 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
 
     lua.loadBuffer(
-        \\local M = table.create(0, 7)
+        \\local M = table.create(0, 10)
         \\M.get = function(path, handler)
         \\  return M.route(path, "GET", handler)
         \\end
@@ -672,6 +748,10 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
         \\M.datastar_stream = function(callback)
         \\  assert(type(callback) == "function", "expected a Datastar stream callback")
         \\  return callback
+        \\end
+        \\
+        \\M.datastar_signals = function(request)
+        \\  return request.signals
         \\end
         \\
         \\return M
@@ -699,6 +779,14 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
 
     lua.pushCFunction(twig_datastar);
     lua.setField(twig, "datastar");
+
+    http.pushJsonNull(&lua);
+    lua.setField(twig, "json_null");
+
+    _ = lua.getGlobal("bhp");
+    _ = lua.getField(-1, "raw");
+    lua.setField(twig, "raw");
+    lua.pop(1);
 
     return 1;
 }
@@ -740,7 +828,7 @@ fn twigRegisterRoute(
         return error.UnknownMethod;
     };
 
-    try ctx.router.addRoute(ctx.gpa, path, handler, method);
+    if (try ctx.router.addRoute(ctx.gpa, path, handler, method)) |previous| lua.unref(zlua.REGISTRYINDEX, previous);
 }
 
 // Register a directory as a wildcard GET route. For example,
@@ -768,10 +856,11 @@ fn twig_static(s: ?*zlua.LuaState) callconv(.c) c_int {
     const handler = lua.ref(zlua.REGISTRYINDEX);
     const registered = ctx.router.addRoute(ctx.gpa, route, handler, .GET);
     ctx.gpa.free(route);
-    registered catch |err| {
+    const previous = registered catch |err| {
         lua.unref(zlua.REGISTRYINDEX, handler);
         lua.Lerror("failed to register static route: %s", .{@errorName(err).ptr});
     };
+    if (previous) |ref| lua.unref(zlua.REGISTRYINDEX, ref);
     return 0;
 }
 
@@ -788,31 +877,44 @@ fn twig_serve_static(s: ?*zlua.LuaState) callconv(.c) c_int {
     const relative = lua.toLString(-1);
 
     lua.pop(2);
-    if (std.mem.indexOf(u8, relative, "..") != null or std.mem.indexOfScalar(u8, relative, '\\') != null) {
-        _ = lua.pushString("invalid static path");
-        return 1;
+    var parts = std.mem.tokenizeScalar(u8, relative, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or
+            std.mem.indexOfAny(u8, part, "\\\x00") != null)
+        {
+            return pushStaticError(&lua, .not_found);
+        }
     }
 
     const file_path = std.fs.path.join(ctx.gpa, &.{ ctx.site_path, directory, relative }) catch {
-        _ = lua.pushString("could not build static path");
-        return 1;
+        return pushStaticError(&lua, .internal_server_error);
     };
     defer ctx.gpa.free(file_path);
 
     const content = Io.Dir.cwd().readFileAlloc(ctx.io, file_path, ctx.gpa, .limited(16 * 1024 * 1024)) catch |err| {
-        if (err == std.Io.Cancelable.Canceled) ctx.io.recancel();
-
-        log.err("Failed to reead content with error {t}", .{err});
-        const message = std.fmt.allocPrint(ctx.gpa, "static file not found: {s} ({t})", .{ relative, err }) catch {
-            _ = lua.pushString("static file not found");
-            return 1;
-        };
-        defer ctx.gpa.free(message);
-        _ = lua.pushLString(message);
-        return 1;
+        switch (err) {
+            error.FileNotFound, error.NotDir, error.IsDir => return pushStaticError(&lua, .not_found),
+            error.Canceled => ctx.io.recancel(),
+            else => log.err("Failed to read static file: {t}", .{err}),
+        }
+        return pushStaticError(&lua, .internal_server_error);
     };
     defer ctx.gpa.free(content);
     _ = lua.pushLString(content);
+    return 1;
+}
+
+fn pushStaticError(lua: *const zlua.State, status: std.http.Status) c_int {
+    lua.createTable(0, 3);
+    const response = lua.getTop();
+    lua.pushInteger(@backingInt(status));
+    lua.setField(response, "status");
+    _ = lua.pushLString(status.phrase().?);
+    lua.setField(response, "body");
+    lua.createTable(0, 1);
+    _ = lua.pushLString("text/plain; charset=utf-8");
+    lua.setField(-2, "Content-Type");
+    lua.setField(response, "headers");
     return 1;
 }
 
@@ -889,3 +991,35 @@ const not_found =
     \\</html>
     \\
 ;
+
+test "LSX escapes interpolated text and attributes while preserving trusted markup" {
+    var lua: zlua.State = .{ .gpa = std.testing.allocator };
+    try lua.new(0);
+    defer lua.close();
+    lua.openLibs();
+    try lua.loadBuffer(lsx_runtime, "@lsx-runtime");
+    try lua.pcall(0, 0, 0);
+
+    const source =
+        \\local text = [["A & B" < C]]
+        \\return <><p title={text}>{text} &amp;</p><p title="A &amp; B" /><p class={{text}} />{bhp.raw("<em>trusted</em>")}</>
+    ;
+    const generated = try lsx.transpileLSX(std.testing.allocator, source, "test.lsx");
+    defer std.testing.allocator.free(generated);
+
+    _ = lua.getGlobal("bhp");
+    _ = lua.getField(-1, "_sources");
+    _ = lua.pushLString(source);
+    lua.setField(-2, "test.lsx");
+    lua.pop(1);
+    _ = lua.getField(-1, "render");
+    try lua.loadBuffer(generated, "@test.lsx");
+    try lua.pcall(0, 1, 0);
+    try lua.pcall(1, 1, 0);
+
+    try std.testing.expectEqualStrings(
+        "<p title=\"&quot;A &amp; B&quot; &lt; C\">&quot;A &amp; B&quot; &lt; C&amp;</p>" ++
+            "<p title=\"A &amp; B\"></p><p class=\"&quot;A &amp; B&quot; &lt; C\"></p><em>trusted</em>",
+        lua.toLString(-1),
+    );
+}

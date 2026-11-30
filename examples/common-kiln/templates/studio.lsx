@@ -1,9 +1,40 @@
+local twig = require("twig")
 local props = ...
 local class = props.class
 local title = class and (class.title .. " | Common Kiln") or "Common Kiln | Workshop schedule"
 local content
 
 if class then
+    local booking = props.booking or { errors = {} }
+    local booking_content
+    if props.booked then
+        booking_content = <p role="status">Your preview request was accepted. This demo does not reserve seats or save contact details.</p>
+    else
+        local summary, name_error, email_error
+        if props.booking then
+            summary = <p class="form-error" role="alert">Check the highlighted fields and submit again.</p>
+        end
+        if booking.errors.name then
+            name_error = <p class="form-error" id="name-error">{ booking.errors.name }</p>
+        end
+        if booking.errors.email then
+            email_error = <p class="form-error" id="email-error">{ booking.errors.email }</p>
+        end
+        booking_content = <form action={ "/class/" .. class.slug .. "/book#booking" } method="post">
+            { summary }
+            <label for="booking-name">Name</label>
+            <input id="booking-name" name="name" autocomplete="name" maxlength="100" required
+                value={ booking.name or "" } aria-invalid={ booking.errors.name and "true" or nil }
+                aria-describedby={ booking.errors.name and "name-error" or nil } />
+            { name_error }
+            <label for="booking-email">Email</label>
+            <input id="booking-email" name="email" type="email" autocomplete="email" maxlength="254" required
+                value={ booking.email or "" } aria-invalid={ booking.errors.email and "true" or nil }
+                aria-describedby={ booking.errors.email and "email-error" or nil } />
+            { email_error }
+            <button class="button" type="submit">Submit preview request</button>
+        </form>
+    end
     content = <article class="detail wrap">
         <a class="back-link" href="/#schedule">Back to the schedule</a>
         <div class="detail-grid">
@@ -23,6 +54,10 @@ if class then
             <p>{ class.details }</p>
             <h2>What’s included</h2>
             <p>{ class.materials }</p>
+        </section>
+        <section class="booking class-info" id="booking" aria-labelledby="booking-title">
+            <h2 id="booking-title">Book a place</h2>
+            { booking_content }
         </section>
     </article>
 else
@@ -78,7 +113,7 @@ return <><!DOCTYPE html>
     <meta name="description" content="A sample calendar for a community ceramics studio." />
     <title>{ title }</title>
     <link rel="stylesheet" href="/assets/studio.css" />
-    { require("twig").datastar() }
+    { twig.raw(twig.datastar()) }
 </head>
 <body>
     <header class="masthead wrap">

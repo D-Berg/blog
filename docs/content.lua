@@ -1,0 +1,1274 @@
+local M = {}
+
+M.pages = {
+    {
+        slug = "",
+        path = "/",
+        group = "Start",
+        nav_title = "Overview",
+        title = "Twig documentation",
+        summary = "Twig is a Zig HTTP server that runs sites written in Lua with LSX templates, static file serving, and bundled Datastar support.",
+        sections = {
+            {
+                id = "overview",
+                title = "What Twig provides",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "A Twig site is a directory containing a `main.lua` file. When the server starts, each worker loads `main.lua` in its own Lua 5.5 state, registers routes on the `twig` module, and serves HTTP traffic directly from the compiled binary.",
+                    },
+                    {
+                        kind = "list",
+                        items = {
+                            "Trie-based URL routing with literal segments, `:param` captures, `*wildcard` paths, and `HEAD` fallback.",
+                            "Typed request tables with decoded query parameters, URL-encoded form fields, headers, and raw bodies.",
+                            "LSX templates that embed HTML tags inside Lua expressions with automatic text and attribute escaping.",
+                            "Static directory serving via `twig.static`, plus preloaded `etlua` if you prefer ERB-style templates.",
+                            "Bundled Datastar v1.0.5 client delivery, signal decoding, and Server-Sent Events streaming.",
+                            "File watching (`--watch`) and browser Lua tracebacks (`--debug`) during development.",
+                        },
+                    },
+                },
+            },
+            {
+                id = "minimal-example",
+                title = "Minimal site",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "A working site needs only `main.lua`. Create a directory, add the file below, and pass the directory path to the server.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "main.lua",
+                        code = [[local twig = require("twig")
+
+twig.static("/assets", "static")
+
+twig.get("/", function()
+    return twig.render("templates/index.lsx", {
+        title = "Notes",
+        items = { "Routing", "LSX templates", "Static files" },
+    })
+end)
+
+twig.get("/items/:slug", function(request)
+    return {
+        status = 200,
+        body = "Requested " .. request.params.slug,
+        headers = { ["Content-Type"] = "text/plain; charset=utf-8" },
+    }
+end)]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        code = [[zig build run -- --watch path/to/site]],
+                    },
+                },
+            },
+            {
+                id = "guides",
+                title = "Documentation map",
+                blocks = {
+                    {
+                        kind = "links",
+                        items = {
+                            {
+                                title = "Getting started",
+                                href = "/getting-started",
+                                desc = "Build the binary, create a site directory, and run the included examples.",
+                            },
+                            {
+                                title = "CLI and configuration",
+                                href = "/configuration",
+                                desc = "Command-line flags, `config.lua` fields, watch mode, debug mode, and the worker model.",
+                            },
+                            {
+                                title = "Routing",
+                                href = "/routing",
+                                desc = "HTTP methods, path parameters, wildcards, route precedence, and status codes.",
+                            },
+                            {
+                                title = "Requests and responses",
+                                href = "/requests-and-responses",
+                                desc = "Request table fields, body limits, response tables, headers, and Content-Type detection.",
+                            },
+                            {
+                                title = "LSX templates",
+                                href = "/templates",
+                                desc = "Template syntax, props, fragments, components, escaping rules, `twig.raw`, and `etlua`.",
+                            },
+                            {
+                                title = "Static files",
+                                href = "/static-files",
+                                desc = "Serving directories with `twig.static`, path validation, and size limits.",
+                            },
+                            {
+                                title = "Datastar and streaming",
+                                href = "/datastar",
+                                desc = "Serving the bundled Datastar client, reading signals, and streaming SSE element patches.",
+                            },
+                            {
+                                title = "Editor setup and deployment",
+                                href = "/editor-and-deployment",
+                                desc = "Configuring LuaLS type definitions and running a site under systemd.",
+                            },
+                            {
+                                title = "API reference",
+                                href = "/api",
+                                desc = "Signatures and behavior for every function and field on `twig`.",
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "getting-started",
+        path = "/getting-started",
+        group = "Start",
+        title = "Getting started",
+        summary = "Build the Twig server, create your first site, and inspect the bundled examples.",
+        sections = {
+            {
+                id = "prerequisites",
+                title = "Prerequisites and building",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Twig builds with Zig 0.17.1 and expects `zlua` checked out alongside the repository at `../zlua`. If you use Nix, the repository flake provides Zig, ZLS, and LuaLS.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        code = [[nix develop
+zig build
+zig build test]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Building installs the server executable at `zig-out/bin/twig`. You can run it directly or through `zig build run --`.",
+                    },
+                },
+            },
+            {
+                id = "site-layout",
+                title = "Site directory layout",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Pass a site directory as the positional argument to the server. If omitted, the server uses the current working directory.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "text",
+                        code = [[my-site/
+  config.lua        -- Optional address, port, and max_streams
+  main.lua          -- Required entry point that registers routes
+  templates/        -- LSX templates rendered by twig.render()
+    index.lsx
+  static/           -- Files served by twig.static()
+    style.css]],
+                    },
+                },
+            },
+            {
+                id = "first-site",
+                title = "Create a site",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Create `config.lua`, `main.lua`, and an LSX template in `templates/home.lsx`.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "config.lua",
+                        code = [[return {
+    address = "127.0.0.1",
+    port = 8000,
+}]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "main.lua",
+                        code = [[local twig = require("twig")
+
+twig.static("/static", "static")
+
+twig.get("/", function()
+    return twig.render("templates/home.lsx", { name = "world" })
+end)
+
+twig.get("/hello/:name", function(request)
+    return twig.render("templates/home.lsx", { name = request.params.name })
+end)]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        label = "templates/home.lsx",
+                        code = [[local props = ...
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hello</title>
+</head>
+<body>
+    <h1>Hello, { props.name }</h1>
+</body>
+</html>
+</>]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Start the server with `--debug` so template and route edits reload automatically and Lua errors display in the browser.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        code = [[zig build run -- --debug my-site]],
+                    },
+                },
+            },
+            {
+                id = "examples",
+                title = "Included examples",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "The `examples/` directory contains runnable sites demonstrating routing, forms, LSX templates, `etlua`, and Datastar streams.",
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Directory", "Default address", "Demonstrates" },
+                        rows = {
+                            { "`examples/simple`", "`http://0.0.0.0:6969`", "Basic route, LSX template, and static assets" },
+                            { "`examples/field-journal`", "`http://127.0.0.1:6970`", "Article index, dispatch pages, and local images" },
+                            { "`examples/common-kiln`", "`http://127.0.0.1:6971`", "Filtered schedule, POST form validation (`422`), and `303` redirect" },
+                            { "`examples/interline`", "`http://127.0.0.1:6972`", "Datastar signals, fragment updates, and SSE streaming" },
+                            { "`examples/flask_routing`", "`http://127.0.0.1:6973`", "URL parameters, GET/POST on one path, and Lua error tracebacks" },
+                            { "`examples/flask_templates`", "`http://127.0.0.1:6974`", "LSX templates, static CSS, and missing-template errors" },
+                            { "`examples/etlua_templating`", "`http://127.0.0.1:8000`", "Rendering with the preloaded `etlua` module" },
+                        },
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "configuration",
+        path = "/configuration",
+        group = "Start",
+        title = "CLI and configuration",
+        summary = "Command-line options, config.lua settings, watch mode, debug error pages, and the worker model.",
+        sections = {
+            {
+                id = "cli",
+                title = "Command-line usage",
+                blocks = {
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        code = [[twig [--watch] [--debug] [--version] [site-directory]
+zig build run -- [--watch] [--debug] [--version] [site-directory]],
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Argument", "Behavior" },
+                        rows = {
+                            { "`--watch`", "Scans the site directory every 250 ms and reloads workers on file changes." },
+                            { "`--debug`", "Enables `--watch` and shows a read-only Lua stack traceback in the browser on HTTP 500 errors." },
+                            { "`-v`, `--version`", "Prints the version string and exits." },
+                            { "`-h`, `--help`", "Prints usage text and exits." },
+                            { "`--`", "Stops option parsing so a site directory starting with `-` can be passed." },
+                            { "`site-directory`", "Path to the site directory containing `main.lua`. Defaults to `.`." },
+                        },
+                    },
+                },
+            },
+            {
+                id = "config-lua",
+                title = "config.lua",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "An optional `config.lua` file in the site root can return a table to override default server settings. If `config.lua` is missing, unreadable, or does not return a table, defaults are used.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "config.lua",
+                        code = [[return {
+    address = "127.0.0.1",
+    port = 8000,
+    max_streams = 8,
+}]],
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Field", "Type", "Default", "Notes" },
+                        rows = {
+                            { "`address`", "`string`", "`\"127.0.0.1\"`", "IPv4 bind address parsed as an IPv4 literal." },
+                            { "`port`", "`integer` or `string`", "`8000`", "TCP port in `0`–`65535`. String values are parsed with base auto-detection." },
+                            { "`max_streams`", "`integer`", "`n_workers / 4`", "Nonnegative integer limiting concurrent Datastar streams. Clamped to at most `n_workers - 1`." },
+                        },
+                    },
+                    {
+                        kind = "note",
+                        text = "Changes to `config.lua` are read only at startup. Restart the server after editing bind address, port, or `max_streams`.",
+                    },
+                },
+            },
+            {
+                id = "watch-and-debug",
+                title = "Watch and debug modes",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "With `--watch`, a background task snapshots file metadata (inode, kind, size, mtime, ctime) across the site directory every 250 ms, including subdirectories. It skips `.git` directories and does not follow symlinks.",
+                    },
+                    {
+                        kind = "p",
+                        text = "When any file is edited, added, atomically replaced, or deleted, the server increments a site revision counter. Each worker checks that revision before dispatching a request and rebuilds its Lua state from `main.lua`. If reloading fails due to a syntax or runtime error, the worker logs a warning and keeps serving its previous working state.",
+                    },
+                    {
+                        kind = "p",
+                        text = "With `--debug`, unhandled Lua errors in handlers or LSX templates return HTTP 500 with `Cache-Control: no-store` and a formatted traceback in the response body. Without `--debug`, browsers receive a generic 500 page and the error is written only to the server log. Errors that occur after a streaming response has begun are always logged instead of replacing the response.",
+                    },
+                },
+            },
+            {
+                id = "worker-model",
+                title = "Worker pool and Lua state",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Twig spawns `4 * cpu_count` concurrent HTTP workers. At startup, `main.lua` is compiled and validated once, then each worker executes it in its own isolated Lua 5.5 state.",
+                    },
+                    {
+                        kind = "note",
+                        title = "Per-worker state",
+                        text = "Lua tables and module-level variables are isolated per worker and reset on `--watch` reloads. Do not rely on in-memory Lua globals for state that must be shared across concurrent requests.",
+                    },
+                    {
+                        kind = "p",
+                        text = "Keep-alive connections wait up to 5 seconds for the next request head before closing. Graceful shutdown responds to `SIGINT` and `SIGTERM`; sending a second signal exits immediately.",
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "routing",
+        path = "/routing",
+        group = "Core",
+        title = "Routing",
+        summary = "Register handlers for HTTP methods, named parameters, and wildcard paths.",
+        sections = {
+            {
+                id = "registering-routes",
+                title = "Registering routes",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Register routes in `main.lua` using `twig.get`, `twig.post`, or `twig.route` for any supported HTTP method.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[local twig = require("twig")
+
+twig.get("/", function(request)
+    return "<!doctype html><h1>Home</h1>"
+end)
+
+twig.post("/submit", function(request)
+    return { status = 303, headers = { Location = "/" } }
+end)
+
+twig.route("/items/:id", "DELETE", function(request)
+    return { status = 204 }
+end)]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Supported HTTP method names are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`, `PATCH`, and `QUERY`. Registering the same path shape and method a second time replaces the earlier handler.",
+                    },
+                },
+            },
+            {
+                id = "path-patterns",
+                title = "Path patterns and captures",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Every route path must start with `/`. Path segments can be literals, single-segment parameters, or a trailing wildcard.",
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Pattern", "Example URL", "Captured `request.params`" },
+                        rows = {
+                            { "`/posts/latest`", "`/posts/latest`", "`{}`" },
+                            { "`/users/:id`", "`/users/ada`", "`{ id = \"ada\" }`" },
+                            { "`/files/*path`", "`/files/img/logo.svg`", "`{ path = \"img/logo.svg\" }`" },
+                        },
+                    },
+                    {
+                        kind = "list",
+                        items = {
+                            "`:param` must include a name after `:` and matches one non-empty path segment.",
+                            "`*wildcard` must include a name after `*` and must be the final segment of the route. Trailing and repeated slashes in wildcard captures are normalized.",
+                            "Route captures retain their original URL encoding; decode percent-escapes yourself if you need decoded values.",
+                            "Because parameter names belong to each registered route, `/items/:name` on `GET` and `/items/:slug` on `POST` can coexist without overwriting each other's capture name.",
+                        },
+                    },
+                },
+            },
+            {
+                id = "precedence",
+                title = "Precedence and method matching",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "At each path segment, the router checks children in fixed order:",
+                    },
+                    {
+                        kind = "list",
+                        items = {
+                            "Literal segment match (highest priority).",
+                            "Named parameter `:param`.",
+                            "Trailing wildcard `*wildcard` (lowest priority).",
+                        },
+                    },
+                    {
+                        kind = "p",
+                        text = "Once the most specific matching path node is selected, Twig checks the request method on that node. An explicit `HEAD` route takes precedence over `GET`; if no `HEAD` route is registered, `HEAD` falls back to the `GET` handler with `request.method == \"HEAD\"`.",
+                    },
+                    {
+                        kind = "p",
+                        text = "If a path matches another method but not the requested one, Twig returns `405 Method Not Allowed` with an `Allow` header listing the permitted methods (including `HEAD` whenever `GET` is registered). Unmatched paths return `404 Not Found`.",
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "requests-and-responses",
+        path = "/requests-and-responses",
+        group = "Core",
+        title = "Requests and responses",
+        summary = "Inspect incoming HTTP request fields and return strings, response tables, or streams.",
+        sections = {
+            {
+                id = "request-table",
+                title = "The request table",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Every route handler receives a single `request` table describing the incoming HTTP request.",
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Field", "Type", "Description" },
+                        rows = {
+                            { "`request.method`", "`string`", "Incoming HTTP method, including `\"HEAD\"` when falling back to a `GET` route." },
+                            { "`request.path`", "`string`", "URL path without the query string." },
+                            { "`request.params`", "`table<string, string>`", "Named route captures. Values retain URL encoding." },
+                            { "`request.query`", "`table<string, string>`", "Decoded query string fields (`+` becomes space, `%XX` decoded). Last value wins on duplicate keys." },
+                            { "`request.headers`", "`table<string, string>`", "Request headers keyed by lowercase header name. Last value wins on duplicate headers." },
+                            { "`request.body`", "`string`", "Raw request body, or `\"\"` when no body is sent." },
+                            { "`request.form`", "`table<string, string>`", "Decoded form fields when `Content-Type` is `application/x-www-form-urlencoded`; empty table otherwise." },
+                            { "`request.signals`", "`table` or `nil`", "Decoded Datastar signal table on Datastar requests; `nil` otherwise." },
+                        },
+                    },
+                    {
+                        kind = "p",
+                        text = "Malformed percent-encoding in query or form fields returns `400 Bad Request`. Bare query keys such as `?draft` decode to an empty string (`request.query.draft == \"\"`).",
+                    },
+                },
+            },
+            {
+                id = "body-limits",
+                title = "Request body limits",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Twig reads up to 1 MiB of request body, including chunked transfer-encoded bodies, with a 10-second timeout.",
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Condition", "HTTP status" },
+                        rows = {
+                            { "Body exceeds 1 MiB (`Content-Length` or streamed)", "`413 Payload Too Large`" },
+                            { "Body read exceeds 10 seconds", "`408 Request Timeout`" },
+                            { "`Expect` header other than `100-continue`", "`417 Expectation Failed`" },
+                            { "`HEAD` request sent with a body, or invalid body read", "`400 Bad Request`" },
+                        },
+                    },
+                },
+            },
+            {
+                id = "response-values",
+                title = "Returning responses",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "A handler can return a `string`, a `number`, a response table, or a Datastar stream callback created with `twig.datastar_stream`.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[twig.post("/contact", function(request)
+    local email = (request.form.email or ""):match("^%s*(.-)%s*$")
+    if email == "" then
+        return {
+            status = 422,
+            body = "An email address is required.",
+            headers = {
+                ["Content-Type"] = "text/plain; charset=utf-8",
+            },
+        }
+    end
+
+    return {
+        status = 303,
+        headers = {
+            Location = "/contact?submitted=1",
+            ["Set-Cookie"] = {
+                "submitted=1; Path=/; HttpOnly",
+                "flash=saved; Path=/",
+            },
+        },
+    }
+end)]],
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Field", "Type", "Default", "Rules" },
+                        rows = {
+                            { "`status`", "`integer`", "`200`", "Must be an integer in `200`–`599`. Bodies are stripped for `204`, `205`, and `304`." },
+                            { "`body`", "`string` or `number`", "`\"\"`", "Sent as the response payload." },
+                            { "`headers`", "`table`", "`{}`", "Maps valid HTTP header names to a `string` or an array of strings for repeated headers." },
+                        },
+                    },
+                    {
+                        kind = "note",
+                        title = "Managed and disallowed headers",
+                        text = "Twig rejects control characters in header values, multiple `Content-Type` headers, and transport headers managed by the server (`connection`, `content-length`, `transfer-encoding`, `trailer`, `upgrade`, `keep-alive`). Returning an invalid response table results in HTTP 500.",
+                    },
+                },
+            },
+            {
+                id = "content-type",
+                title = "Automatic Content-Type detection",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "If a handler does not set `Content-Type` and the response has a non-empty body or status `200`, Twig infers `Content-Type` first from the request path extension, then from the opening bytes of the body:",
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Match", "Detected Content-Type" },
+                        rows = {
+                            { "`.html`", "`text/html`" },
+                            { "`.css`", "`text/css`" },
+                            { "`.js`", "`text/javascript`" },
+                            { "`.svg`", "`image/svg+xml`" },
+                            { "`.jpg`, `.jpeg`", "`image/jpeg`" },
+                            { "`.xml`", "`text/xml`" },
+                            { "`.lsx`", "`text/lsx`" },
+                            { "Body starts with `<!doctype html`, `<!DOCTYPE html`, or `<html`", "`text/html; charset=utf-8`" },
+                            { "Body starts with `<svg`", "`image/svg+xml`" },
+                            { "Anything else", "`application/octet-stream`" },
+                        },
+                    },
+                    {
+                        kind = "p",
+                        text = "Set `Content-Type` explicitly when returning HTML fragments without a `<!DOCTYPE html>` prefix, JSON, or plain text.",
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "templates",
+        path = "/templates",
+        group = "Core",
+        title = "LSX templates",
+        summary = "Write HTML trees directly inside Lua templates with automatic escaping, components, and fragments.",
+        sections = {
+            {
+                id = "rendering",
+                title = "Rendering a template",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Call `twig.render(path, props)` with a path relative to the site directory. Twig reads the `.lsx` file (up to 4 MiB), transpiles its embedded HTML tags into Lua tables, executes the chunk with `props` as its first vararg (`...`), and renders the returned node tree to an HTML string.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "main.lua",
+                        code = [[twig.get("/posts", function()
+    return twig.render("templates/posts.lsx", {
+        title = "Posts",
+        posts = {
+            { slug = "first", title = "First note" },
+            { slug = "second", title = "Second note" },
+        },
+    })
+end)]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        label = "templates/posts.lsx",
+                        code = [[local props = ...
+
+local items = {}
+for _, post in ipairs(props.posts) do
+    items[#items + 1] = <li>
+        <a href={ "/posts/" .. post.slug }>{ post.title }</a>
+    </li>
+end
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <title>{ props.title }</title>
+</head>
+<body>
+    <h1>{ props.title }</h1>
+    <ul>{ items }</ul>
+</body>
+</html>
+</>]],
+                    },
+                },
+            },
+            {
+                id = "syntax",
+                title = "Expressions, fragments, and attributes",
+                blocks = {
+                    {
+                        kind = "list",
+                        items = {
+                            "Fragments `<>...</>` return multiple sibling nodes without adding a wrapper element. Wrap `<!DOCTYPE html>` and `<html>` in a fragment for full documents.",
+                            "Braces `{ expr }` evaluate a Lua expression as a child node. Plain arrays of nodes render in order; `nil` and booleans (`true`, `false`) render nothing, allowing patterns like `is_admin and <a href=\"/admin\">Admin</a>`.",
+                            "Quoted attributes (`class=\"nav\"`) preserve entities as authored. Dynamic attributes (`href={ url }`) escape string values.",
+                            "Boolean attributes work both bare (`<button disabled>`) and dynamically (`aria-current={ active and \"page\" or false }`). Setting an attribute to `true` emits the attribute name alone; `false` or `nil` omits it.",
+                            "The `class` attribute also accepts an array of strings, joined with spaces: `class={ { \"tab\", \"active\" } }`.",
+                            "Dashed and namespaced attribute names such as `aria-label` and `data-on:click` are supported.",
+                            "HTML comments (`<!-- ... -->`) are stripped from the rendered output. Standard HTML void elements (`meta`, `link`, `img`, `input`, `br`, `hr`, etc.) omit closing tags when empty.",
+                        },
+                    },
+                },
+            },
+            {
+                id = "components",
+                title = "Custom components",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Any tag starting with an uppercase letter calls a Lua function in scope with `(attrs, children)`. The function returns another LSX node.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        code = [[local function Notice(attrs, children)
+    local heading = attrs.title and <strong>{ attrs.title }</strong>
+    return <aside class="notice">
+        { heading }
+        <div>{ children }</div>
+    </aside>
+end
+
+return <Notice title="Warning">
+    <p>Restart the server after editing config.lua.</p>
+</Notice>]],
+                    },
+                },
+            },
+            {
+                id = "escaping",
+                title = "Escaping and twig.raw",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "LSX escapes `&`, `<`, `>`, `\"`, and `'` in all interpolated child text and dynamic attributes. To insert trusted HTML without escaping — such as the string returned by a nested `twig.render` call or `twig.datastar()` — wrap it with `twig.raw(html)`.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        code = [[local twig = require("twig")
+local props = ...
+local body_html = twig.render("templates/article.lsx", props)
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    { twig.raw(twig.datastar()) }
+</head>
+<body>
+    <main>{ twig.raw(body_html) }</main>
+</body>
+</html>
+</>]],
+                    },
+                    {
+                        kind = "note",
+                        title = "Script, style, and URL safety",
+                        text = "Interpolating a plain value inside `<script>` or `<style>` raises a Lua error unless wrapped in `twig.raw`. Always validate untrusted values before placing them in `href`, `src`, or event handler attributes.",
+                    },
+                },
+            },
+            {
+                id = "transpiler-notes",
+                title = "LSX Lua subset notes",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "The LSX transpiler parses standard Lua blocks (`if`, `for`, `while`, `local`, `function`, `break`, `return`, assignments, and calls). A few Lua constructs are not handled by the LSX transpiler: `do ... end`, `repeat ... until`, `goto` / `::label::`, and extended long strings `[=[...]=]`. Bind conditional tags to a local variable in Lua before interpolating them inside `{ ... }`, since child expressions do not transpile nested tags. Keep complex logic in `.lua` modules and pass prepared data in `props`.",
+                    },
+                },
+            },
+            {
+                id = "etlua",
+                title = "Using etlua",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Twig preloads `etlua` in every worker state for ERB-style templates if you prefer string templates over LSX.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [=[local twig = require("twig")
+local etlua = require("etlua")
+
+local tpl = etlua.compile([[
+<!doctype html>
+<h1>Hello <%= name %></h1>
+<ul>
+<% for _, item in ipairs(items) do %>
+    <li><%= item %></li>
+<% end %>
+</ul>
+]])
+
+twig.get("/", function()
+    return tpl({ name = "Ada", items = { "One", "Two" } })
+end)]=],
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "static-files",
+        path = "/static-files",
+        group = "Core",
+        title = "Static files",
+        summary = "Serve CSS, JavaScript, images, and other files from a directory inside your site.",
+        sections = {
+            {
+                id = "serving-directories",
+                title = "Mapping a static directory",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Call `twig.static(prefix, directory)` in `main.lua` to serve files from `<site>/<directory>` under `<prefix>`. Internally, Twig registers a `GET` wildcard route at `<prefix>/*path` (which also responds to `HEAD`).",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[local twig = require("twig")
+
+-- Serves <site>/static/app.css at /assets/app.css
+twig.static("/assets", "static")
+
+-- Serves <site>/public/robots.txt at /robots.txt
+twig.static("/", "public")]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Because literal and parameterized routes have higher precedence than wildcards, explicit routes like `twig.get(\"/\", ...)` continue to work alongside `twig.static(\"/\", \"public\")`.",
+                    },
+                },
+            },
+            {
+                id = "safety-and-limits",
+                title = "Path safety, size limits, and MIME types",
+                blocks = {
+                    {
+                        kind = "list",
+                        items = {
+                            "Path traversal segments (`.` and `..`), backslashes (`\\`), and NUL bytes are rejected with `404 Not Found`.",
+                            "Missing files and directory paths return `404 Not Found` (`text/plain; charset=utf-8`).",
+                            "Static files are read up to a maximum of 16 MiB.",
+                            "Response `Content-Type` is inferred from the file extension using Twig's extension map (`.css`, `.js`, `.html`, `.svg`, `.jpg`/`.jpeg`, `.xml`, `.lsx`) with fallback sniffing.",
+                        },
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "datastar",
+        path = "/datastar",
+        group = "Interactive",
+        title = "Datastar and streaming",
+        summary = "Load the bundled Datastar client, decode client signals, and stream SSE element patches.",
+        sections = {
+            {
+                id = "bundled-client",
+                title = "Including the bundled client",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Twig embeds Datastar v1.0.5 directly in the server binary and serves it at `/_twig/datastar-1.0.5.js` with `Cache-Control: public, max-age=31536000, immutable`. Insert the script tag in your template `<head>` with `twig.datastar()`.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        code = [[local twig = require("twig")
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    { twig.raw(twig.datastar()) }
+</head>
+<body data-signals="{count: 0}">
+    <button type="button" data-on:click="@post('/increment')">Increment</button>
+    <p id="count">0</p>
+</body>
+</html>
+</>]],
+                    },
+                },
+            },
+            {
+                id = "reading-signals",
+                title = "Reading Datastar signals",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Call `twig.datastar_signals(request)` (or read `request.signals` directly) to inspect decoded signals sent by Datastar.",
+                    },
+                    {
+                        kind = "list",
+                        items = {
+                            "Ordinary requests without `Datastar-Request: true` return `nil`.",
+                            "Datastar requests with no signals return an empty table `{}`.",
+                            "For `GET`, `HEAD`, and `DELETE`, Twig decodes JSON from the `datastar` query parameter. For other methods, Twig reads the `application/json` request body.",
+                            "JSON objects become Lua tables, JSON arrays become 1-indexed Lua arrays, and JSON `null` becomes the sentinel `twig.json_null`.",
+                            "Malformed JSON, a non-object JSON root, non-finite numbers, or nesting depth of 32 or more returns `400 Bad Request` before your handler runs.",
+                        },
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[twig.post("/increment", function(request)
+    local signals = twig.datastar_signals(request)
+    local next_count = (signals and tonumber(signals.count) or 0) + 1
+    local html = string.format('<p id="count">%d</p>', next_count)
+
+    if signals then
+        return twig.datastar_stream(function(patch)
+            patch(html)
+        end)
+    end
+    return { body = html, headers = { ["Content-Type"] = "text/html; charset=utf-8" } }
+end)]],
+                    },
+                },
+            },
+            {
+                id = "streaming",
+                title = "Streaming SSE element patches",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Return `twig.datastar_stream(function(patch) ... end)` from a handler to open a `text/event-stream; charset=utf-8` response with `Cache-Control: no-cache, no-transform`.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[twig.get("/updates", function()
+    return twig.datastar_stream(function(patch)
+        patch('<p id="status">Step 1 of 3</p>')
+        patch('<p id="status">Step 2 of 3</p>', 1000)
+        patch('<p id="status">Done</p>', 1000)
+    end)
+end)]],
+                    },
+                    {
+                        kind = "list",
+                        items = {
+                            "Each `patch(html)` call emits a `datastar-patch-elements` event (framing every line with `data: elements `) and flushes immediately.",
+                            "The optional second argument `delay_ms` sleeps for that many milliseconds before sending the patch. Negative values raise a Lua error.",
+                            "The stream ends cleanly when the callback returns. Calling `patch` after disconnect, cancellation, or callback return raises a Lua error.",
+                            "Each open stream occupies one worker. By default, streams may use up to `n_workers / 4` workers (clamped to `n_workers - 1`). Adjust this with `max_streams` in `config.lua`. When capacity is reached, Twig responds with `503 Service Unavailable` and `Retry-After: 1`.",
+                        },
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "editor-and-deployment",
+        path = "/editor-and-deployment",
+        group = "Interactive",
+        title = "Editor setup and deployment",
+        summary = "Enable LuaLS completions and type checking, and run a Twig site as a systemd service.",
+        sections = {
+            {
+                id = "luals",
+                title = "LuaLS editor support",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "The repository includes type declarations in `types/twig.d.lua` and `types/lsx.d.lua`. Opening the repository root with LuaLS picks up `.luarc.json` automatically so `require(\"twig\")` provides completions and request/response types.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "json",
+                        label = ".luarc.json",
+                        code = [[{
+  "runtime.version": "Lua 5.5",
+  "workspace.library": ["./types"]
+}]],
+                    },
+                    {
+                        kind = "p",
+                        text = "For a site stored in a separate repository, copy `types/twig.d.lua` into the site's `types/` directory and add `\"./types\"` to `workspace.library` in its `.luarc.json`. Twig supplies the runtime `twig` module automatically.",
+                    },
+                },
+            },
+            {
+                id = "systemd",
+                title = "Running under systemd",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "On Linux, copy the compiled binary to `~/twig`, place your site in `~/site`, and create a user unit file at `~/.config/systemd/user/twig.service`.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "ini",
+                        label = "~/.config/systemd/user/twig.service",
+                        code = [[[Unit]
+Description=Twig
+After=network.target
+
+[Service]
+ExecStart=%h/twig %h/site
+WorkingDirectory=%h/site
+Restart=on-failure
+
+[Install]
+WantedBy=default.target]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Enable and start the service, then follow its logs with `journalctl`:",
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        code = [[systemctl --user daemon-reload
+systemctl --user enable --now twig
+systemctl --user status twig
+journalctl --user -u twig.service -f]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Run `sudo loginctl enable-linger \"$USER\"` if the service should remain running after you log out.",
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "api",
+        path = "/api",
+        group = "Reference",
+        title = "API reference",
+        summary = "Complete reference for the twig Lua module, request and response tables, and configuration fields.",
+        sections = {
+            {
+                id = "module-functions",
+                title = "twig module",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Load the module in `main.lua` or any LSX template with `local twig = require(\"twig\")`.",
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.route(path, method, handler)",
+                        summary = "Register a handler for a path pattern and HTTP method.",
+                        details = {
+                            "`path`: string starting with `/`; supports `:param` and trailing `*wildcard` segments.",
+                            "`method`: `\"GET\"`, `\"HEAD\"`, `\"POST\"`, `\"PUT\"`, `\"DELETE\"`, `\"CONNECT\"`, `\"OPTIONS\"`, `\"TRACE\"`, `\"PATCH\"`, or `\"QUERY\"`.",
+                            "`handler`: `fun(request: Twig.Request): string|number|Twig.Response|Twig.Stream`.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.get(path, handler)",
+                        summary = "Shorthand for `twig.route(path, \"GET\", handler)`.",
+                        details = {
+                            "Also handles `HEAD` requests unless an explicit `HEAD` route is registered for the same path.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.post(path, handler)",
+                        summary = "Shorthand for `twig.route(path, \"POST\", handler)`.",
+                        details = {},
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.static(prefix, directory)",
+                        summary = "Serve files from `<site>/<directory>` under `<prefix>/*path`.",
+                        details = {
+                            "`prefix`: URL prefix such as `\"/assets\"` or `\"/\"`.",
+                            "`directory`: site-relative directory path such as `\"static\"`.",
+                            "Rejects `.`, `..`, `\\`, and NUL bytes; reads up to 16 MiB per file.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.render(path, props?)",
+                        summary = "Compile and render a site-relative `.lsx` template to an HTML string.",
+                        details = {
+                            "`path`: site-relative path to an `.lsx` file (up to 4 MiB).",
+                            "`props`: optional table passed as `...` into the template chunk.",
+                            "Returns an HTML `string`. Wrap with `twig.raw()` when embedding inside another LSX template.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.raw(html)",
+                        summary = "Wrap a trusted HTML string so LSX renders it without escaping.",
+                        details = {
+                            "`html`: must be a `string`; raises a Lua error otherwise.",
+                            "Required for inserting nested `twig.render` output, `twig.datastar()`, or dynamic content inside `<script>` and `<style>`.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.datastar()",
+                        summary = "Return the `<script type=\"module\">` tag for Twig's bundled Datastar v1.0.5 client.",
+                        details = {
+                            "Returns `'<script type=\"module\" src=\"/_twig/datastar-1.0.5.js\"></script>'`.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.datastar_signals(request)",
+                        summary = "Return the decoded Datastar signals table for `request`, or `nil` for ordinary requests.",
+                        details = {
+                            "Equivalent to reading `request.signals`.",
+                            "JSON `null` values in signals are represented by `twig.json_null`.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.datastar_stream(callback)",
+                        summary = "Mark a callback `fun(patch)` as an SSE response stream.",
+                        details = {
+                            "`patch(html, delay_ms?)`: sends a `datastar-patch-elements` event after an optional nonnegative delay in milliseconds.",
+                            "Closes the stream when `callback` returns.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.json_null",
+                        summary = "Lightuserdata sentinel representing JSON `null` inside decoded Datastar signals.",
+                        details = {
+                            "Compare with `value == twig.json_null` to distinguish explicit `null` from absent keys (`nil`).",
+                        },
+                    },
+                },
+            },
+            {
+                id = "types-summary",
+                title = "Data structures",
+                blocks = {
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "types/twig.d.lua (excerpt)",
+                        code = [[---@class Twig.Request
+---@field method Twig.Method
+---@field path string
+---@field params table<string, string?>
+---@field query table<string, string?>
+---@field headers table<string, string?>
+---@field body string
+---@field form table<string, string?>
+---@field signals? Twig.Signals
+
+---@class Twig.Response
+---@field status? integer
+---@field body? string|number
+---@field headers? table<string, string|string[]>]],
+                    },
+                },
+            },
+        },
+    },
+}
+
+M.by_path = {}
+M.groups = {}
+
+local group_map = {}
+for index, page in ipairs(M.pages) do
+    page.index = index
+    page.prev = M.pages[index - 1]
+    if page.prev then
+        page.prev.next = page
+    end
+    M.by_path[page.path] = page
+
+    local group = group_map[page.group]
+    if not group then
+        group = { name = page.group, pages = {} }
+        group_map[page.group] = group
+        M.groups[#M.groups + 1] = group
+    end
+    group.pages[#group.pages + 1] = page
+end
+
+local function block_text(block)
+    if block.kind == "p" or block.kind == "note" then
+        return (block.title and (block.title .. " ") or "") .. (block.text or "")
+    elseif block.kind == "code" then
+        return (block.label and (block.label .. " ") or "") .. (block.code or "")
+    elseif block.kind == "list" then
+        return table.concat(block.items, " ")
+    elseif block.kind == "table" then
+        local parts = { table.concat(block.headers, " ") }
+        for _, row in ipairs(block.rows) do
+            parts[#parts + 1] = table.concat(row, " ")
+        end
+        return table.concat(parts, " ")
+    elseif block.kind == "api" then
+        return block.signature .. " " .. block.summary .. " " .. table.concat(block.details or {}, " ")
+    elseif block.kind == "links" then
+        local parts = {}
+        for _, item in ipairs(block.items) do
+            parts[#parts + 1] = item.title .. " " .. item.desc
+        end
+        return table.concat(parts, " ")
+    end
+    return ""
+end
+
+local function strip_backticks(text)
+    return (text:gsub("`", ""))
+end
+
+local search_index = {}
+for _, page in ipairs(M.pages) do
+    for _, section in ipairs(page.sections) do
+        local parts = { page.title, page.summary, section.title }
+        local snippet = ""
+        for _, block in ipairs(section.blocks) do
+            local raw = block_text(block)
+            parts[#parts + 1] = raw
+            if snippet == "" and (block.kind == "p" or block.kind == "api") then
+                snippet = strip_backticks(block.kind == "api" and block.summary or block.text)
+            end
+        end
+        if snippet == "" then
+            snippet = page.summary
+        end
+        if #snippet > 150 then
+            snippet = snippet:sub(1, 147) .. "..."
+        end
+        search_index[#search_index + 1] = {
+            page_title = page.title,
+            section_title = section.title,
+            href = page.path .. "#" .. section.id,
+            snippet = snippet,
+            haystack = strip_backticks(table.concat(parts, " ")):lower(),
+            title_lower = (page.title .. " " .. section.title):lower(),
+        }
+    end
+end
+
+function M.search(raw_query)
+    local query = (raw_query or ""):match("^%s*(.-)%s*$")
+    if query == "" then
+        return {}
+    end
+
+    local terms = {}
+    for term in query:lower():gmatch("%S+") do
+        terms[#terms + 1] = term
+    end
+    if #terms == 0 then
+        return {}
+    end
+
+    local matches = {}
+    for _, entry in ipairs(search_index) do
+        local ok = true
+        local score = 0
+        for _, term in ipairs(terms) do
+            if not entry.haystack:find(term, 1, true) then
+                ok = false
+                break
+            end
+            if entry.title_lower:find(term, 1, true) then
+                score = score + 3
+            else
+                score = score + 1
+            end
+        end
+        if ok then
+            matches[#matches + 1] = {
+                page_title = entry.page_title,
+                section_title = entry.section_title,
+                href = entry.href,
+                snippet = entry.snippet,
+                score = score,
+            }
+        end
+    end
+
+    table.sort(matches, function(a, b)
+        if a.score ~= b.score then
+            return a.score > b.score
+        end
+        return a.page_title < b.page_title
+    end)
+
+    return matches
+end
+
+return M

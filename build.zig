@@ -1,4 +1,5 @@
 const std = @import("std");
+const log = std.log.scoped(.build);
 const manifest = @import("build.zig.zon");
 
 const zalloc = @import("zalloc");
@@ -7,16 +8,9 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    var sem_ver = try std.SemanticVersion.parse(manifest.version);
-
-    var code: u8 = 0;
-    if (b.runAllowFail(&.{ "git", "rev-parse", "--short", "HEAD" }, &code, .ignore)) |git_hash| {
-        if (std.mem.findScalar(u8, git_hash, '\n')) |idx| {
-            sem_ver.build = git_hash[0..idx];
-        } else {
-            sem_ver.build = git_hash;
-        }
-    } else |_| {}
+    const version = getVersion(b) catch |err| {
+        std.debug.panic("Failed to get version: error: {t}", .{err});
+    };
 
     const strip = b.option(bool, "strip", "strip binary of debug info") orelse false;
     const use_heap = b.option(bool, "heap", "use heap allocator") orelse true;
@@ -27,12 +21,12 @@ pub fn build(b: *std.Build) !void {
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "use_heap", use_heap);
-    build_options.addOption(std.SemanticVersion, "version", sem_ver);
+    build_options.addOption([]const u8, "version", version);
     build_options.addOption(usize, "fba_size", fba_size);
 
     const mod = makeModule(b, target, optimize, strip, build_options);
     const exe = b.addExecutable(.{
-        .name = "blog",
+        .name = @tagName(manifest.name),
         .root_module = mod,
     });
 
@@ -144,7 +138,7 @@ fn makeDeployment(b: *std.Build, build_options: *std.Build.Step.Options) !void {
     }), .fast, true, build_options);
 
     const exe = b.addExecutable(.{
-        .name = "blog",
+        .name = @tagName(manifest.name),
         .root_module = mod,
     });
 
@@ -169,4 +163,148 @@ fn makeDeployment(b: *std.Build, build_options: *std.Build.Step.Options) !void {
     restart_blog.step.dependOn(&rsync.step);
     deploy.dependOn(&install_exe.step);
     deploy.dependOn(&restart_blog.step);
+}
+
+// https://codeberg.org/ziglang/zig/src/branch/master/build.zig
+fn getVersion(b: *std.Build) ![]const u8 {
+    const version = manifest.version;
+    // VCS tags and refs can change independently of the build files.
+    b.graph.poisonCache();
+    const repo_root = try b.root.joinString(b.allocator, ".");
+
+    if (try getJjVersion(b, repo_root, version)) |jj_version| {
+        return jj_version;
+    }
+
+    return try getGitVersion(b, repo_root, version);
+}
+
+fn getJjVersion(b: *std.Build, repo_root: []const u8, version: []const u8) !?[]const u8 {
+    const target_rev = "latest(coalesce(@ ~ empty(), @-, @))";
+    const commit_untrimmed = switch (b.runFallible(
+        &.{ "jj", "-R", ".", "--no-pager", "--ignore-working-copy", "log", "-r", target_rev, "--no-graph", "-T", "commit_id.short(8)" },
+        .{ .cwd = .{ .path = repo_root }, .stderr_behavior = .ignore },
+    )) {
+        .success => |output| output,
+        else => return null,
+    };
+
+    const commit_id = std.mem.trim(u8, commit_untrimmed, " \n\r");
+    if (commit_id.len == 0) return null;
+
+    const tag_rev = "latest(ancestors(" ++ target_rev ++ ") & tags(glob:\"*.*.*\"))";
+    const tags_untrimmed = switch (b.runFallible(
+        &.{ "jj", "-R", ".", "--no-pager", "--ignore-working-copy", "log", "-r", tag_rev, "--no-graph", "-T", "tags.map(|t| t.name()).join(\"\\n\")" },
+        .{ .cwd = .{ .path = repo_root }, .stderr_behavior = .ignore },
+    )) {
+        .success => |output| output,
+        else => return b.fmt("{s}+{s}", .{ version, commit_id }),
+    };
+
+    var tagged_ancestor: ?[]const u8 = null;
+    var ancestor_ver: std.SemanticVersion = undefined;
+    var tag_lines = std.mem.tokenizeAny(u8, tags_untrimmed, " \n\r");
+    while (tag_lines.next()) |candidate| {
+        if (std.SemanticVersion.parse(candidate)) |parsed| {
+            tagged_ancestor = candidate;
+            ancestor_ver = parsed;
+            break;
+        } else |_| {}
+    }
+
+    const ancestor_tag = tagged_ancestor orelse return b.fmt("{s}+{s}", .{ version, commit_id });
+
+    const height_rev = tag_rev ++ ".." ++ target_rev;
+    const height_output = switch (b.runFallible(
+        &.{ "jj", "-R", ".", "--no-pager", "--ignore-working-copy", "log", "-r", height_rev, "--no-graph", "-T", "\"x\\n\"" },
+        .{ .cwd = .{ .path = repo_root }, .stderr_behavior = .ignore },
+    )) {
+        .success => |output| output,
+        else => return b.fmt("{s}+{s}", .{ version, commit_id }),
+    };
+
+    const commit_height = std.mem.count(u8, height_output, "\n");
+    if (commit_height == 0) {
+        if (!std.mem.eql(u8, ancestor_tag, version)) {
+            std.debug.panic(
+                "twig version '{s}' does not match tag '{s}'\n",
+                .{ version, ancestor_tag },
+            );
+        }
+        return version;
+    }
+
+    const sem_ver = try std.SemanticVersion.parse(version);
+    if (sem_ver.order(ancestor_ver) == .lt) {
+        std.debug.panic(
+            "version '{f}' must be greater or equal to tagged ancestor '{f}'\n",
+            .{ sem_ver, ancestor_ver },
+        );
+    }
+
+    return b.fmt("{s}-dev.{d}+{s}", .{ version, commit_height, commit_id });
+}
+
+fn getGitVersion(b: *std.Build, repo_root: []const u8, version: []const u8) ![]const u8 {
+    const git_describe_untrimmed = switch (b.runFallible(
+        &.{ "git", "--git-dir", ".git", "describe", "--match", "*.*.*", "--tags", "--abbrev=8" },
+        .{ .cwd = .{ .path = repo_root }, .stderr_behavior = .ignore },
+    )) {
+        .success => |output| output,
+        else => {
+            const hash_untrimmed = switch (b.runFallible(
+                &.{ "git", "--git-dir", ".git", "rev-parse", "--short=8", "HEAD" },
+                .{ .cwd = .{ .path = repo_root }, .stderr_behavior = .ignore },
+            )) {
+                .success => |output| output,
+                else => return version,
+            };
+            const hash = std.mem.trim(u8, hash_untrimmed, " \n\r");
+            if (hash.len == 0) return version;
+            return b.fmt("{s}+{s}", .{ version, hash });
+        },
+    };
+
+    const git_describe = std.mem.trim(u8, git_describe_untrimmed, " \n\r");
+    switch (std.mem.count(u8, git_describe, "-")) {
+        0 => {
+            // Tagged release version (e.g. 0.10.0).
+            if (!std.mem.eql(u8, git_describe, version)) {
+                std.debug.panic(
+                    "twig version '{s}' does not match Git tag '{s}'\n",
+                    .{ version, git_describe },
+                );
+            }
+            return version;
+        },
+        2 => {
+            // Untagged development build (e.g. 0.10.0-dev.2025+ecf0050a).
+            var it = std.mem.splitScalar(u8, git_describe, '-');
+            const tagged_ancestor = it.first();
+            const commit_height = it.next().?;
+            const commit_id = it.next().?;
+
+            const ancestor_ver = try std.SemanticVersion.parse(tagged_ancestor);
+            const sem_ver = try std.SemanticVersion.parse(version);
+            if (sem_ver.order(ancestor_ver) == .lt) {
+                std.debug.panic(
+                    "version '{f}' must be greater or equal to tagged ancestor '{f}'\n",
+                    .{ sem_ver, ancestor_ver },
+                );
+            }
+
+            // Check that the commit hash is prefixed with a 'g' (a Git convention).
+            if (commit_id.len < 1 or commit_id[0] != 'g') {
+                log.err("Unexpected `git describe` output: {s}\n", .{git_describe});
+                return version;
+            }
+
+            // The version is reformatted in accordance with the https://semver.org specification.
+            return b.fmt("{s}-dev.{s}+{s}", .{ version, commit_height, commit_id[1..] });
+        },
+        else => {
+            log.err("Unexpected `git describe` output: {s}\n", .{git_describe});
+            return version;
+        },
+    }
 }

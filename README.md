@@ -102,15 +102,15 @@ On Linux and macOS, `--watch` scans the site directory every 250 ms, including n
 
 ## Run under systemd
 
-On Linux, copy the built binary to `~/blog`, put the site in `~/site`, and save this unit as `~/.config/systemd/user/blog.service`.
+On Linux, copy the built binary to `~/twig`, put the site in `~/site`, and save this unit as `~/.config/systemd/user/twig.service`.
 
 ```ini
 [Unit]
-Description=Blog
+Description=Twig
 After=network.target
 
 [Service]
-ExecStart=%h/blog %h/site
+ExecStart=%h/twig %h/site
 WorkingDirectory=%h/site
 Restart=on-failure
 
@@ -120,9 +120,9 @@ WantedBy=default.target
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user enable --now blog
-systemctl --user status blog
-journalctl --user -u blog.service -f
+systemctl --user enable --now twig
+systemctl --user status twig
+journalctl --user -u twig.service -f
 ```
 
 Run `sudo loginctl enable-linger "$USER"` if the service should run when you are logged out.

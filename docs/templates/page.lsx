@@ -1,0 +1,117 @@
+local props = ...
+local page = props.page
+
+local function renderInline(text)
+    local nodes = {}
+    local pos = 1
+    local len = #text
+    while pos <= len do
+        local start_tick = text:find("`", pos, true)
+        if not start_tick then
+            nodes[#nodes + 1] = text:sub(pos)
+            break
+        end
+        local end_tick = text:find("`", start_tick + 1, true)
+        if not end_tick then
+            nodes[#nodes + 1] = text:sub(pos)
+            break
+        end
+        if start_tick > pos then
+            nodes[#nodes + 1] = text:sub(pos, start_tick - 1)
+        end
+        nodes[#nodes + 1] = <code>{ text:sub(start_tick + 1, end_tick - 1) }</code>
+        pos = end_tick + 1
+    end
+    return nodes
+end
+
+local function renderBlock(block)
+    if block.kind == "p" then
+        return <p>{ renderInline(block.text) }</p>
+    elseif block.kind == "code" then
+        local header = block.label and <div class="code-label">{ block.label }</div>
+        return <div class="code-block">
+            { header }
+            <pre><code class={ block.lang and ("lang-" .. block.lang) or false }>{ block.code }</code></pre>
+        </div>
+    elseif block.kind == "list" then
+        local items = {}
+        for _, item in ipairs(block.items) do
+            items[#items + 1] = <li>{ renderInline(item) }</li>
+        end
+        return <ul>{ items }</ul>
+    elseif block.kind == "table" then
+        local heads = {}
+        for _, h in ipairs(block.headers) do
+            heads[#heads + 1] = <th scope="col">{ renderInline(h) }</th>
+        end
+        local rows = {}
+        for _, row in ipairs(block.rows) do
+            local cells = {}
+            for _, cell in ipairs(row) do
+                cells[#cells + 1] = <td>{ renderInline(cell) }</td>
+            end
+            rows[#rows + 1] = <tr>{ cells }</tr>
+        end
+        return <div class="table-wrap" role="region" tabindex="0">
+            <table>
+                <thead><tr>{ heads }</tr></thead>
+                <tbody>{ rows }</tbody>
+            </table>
+        </div>
+    elseif block.kind == "note" then
+        local note_title = block.title and <p class="note-title">{ block.title }</p>
+        return <aside class="note">
+            { note_title }
+            <p>{ renderInline(block.text) }</p>
+        </aside>
+    elseif block.kind == "api" then
+        local details
+        if block.details and #block.details > 0 then
+            local items = {}
+            for _, detail in ipairs(block.details) do
+                items[#items + 1] = <li>{ renderInline(detail) }</li>
+            end
+            details = <ul>{ items }</ul>
+        end
+        return <div class="api-entry">
+            <h3 class="api-sig"><code>{ block.signature }</code></h3>
+            <p>{ renderInline(block.summary) }</p>
+            { details }
+        </div>
+    elseif block.kind == "links" then
+        local items = {}
+        for _, item in ipairs(block.items) do
+            items[#items + 1] = <li>
+                <a class="doc-index-link" href={ item.href }>
+                    <span class="doc-index-title">{ item.title }</span>
+                    <span class="doc-index-desc">{ renderInline(item.desc) }</span>
+                </a>
+            </li>
+        end
+        return <ul class="doc-index">{ items }</ul>
+    end
+    return nil
+end
+
+local sections = {}
+for _, section in ipairs(page.sections) do
+    local blocks = {}
+    for _, block in ipairs(section.blocks) do
+        blocks[#blocks + 1] = renderBlock(block)
+    end
+    sections[#sections + 1] = <section class="doc-section" id={ section.id }>
+        <h2>
+            <a class="heading-anchor" href={ "#" .. section.id }>{ section.title }</a>
+        </h2>
+        { blocks }
+    </section>
+end
+
+return <article class="doc-article">
+    <header class="doc-header">
+        <h1>{ page.title }</h1>
+        <p class="doc-summary">{ page.summary }</p>
+    </header>
+    { sections }
+</article>

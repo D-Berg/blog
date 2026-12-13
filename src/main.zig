@@ -32,11 +32,18 @@ pub fn main(init: std.process.Init) !void {
             options.watch = true;
         } else if (parse_options and std.mem.eql(u8, arg, "--debug")) {
             options.debug = true;
+        } else if (parse_options and (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v"))) {
+            var stdout_buf: [64]u8 = undefined;
+            var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
+            const stdout = &stdout_writer.interface;
+            try stdout.print("{s}\n", .{build_options.version});
+            try stdout.flush();
+            return;
         } else if (parse_options and (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))) {
-            std.debug.print("Usage: blog [--watch] [--debug] [site-directory]\n", .{});
+            std.debug.print("Usage: twig [--watch] [--debug] [--version] [site-directory]\n", .{});
             return;
         } else if (path != null or (parse_options and std.mem.startsWith(u8, arg, "-"))) {
-            log.err("Unexpected argument '{s}'. Usage: blog [--watch] [--debug] [site-directory]", .{arg});
+            log.err("Unexpected argument '{s}'. Usage: twig [--watch] [--debug] [--version] [site-directory]", .{arg});
             return error.InvalidArgument;
         } else {
             path = arg;
@@ -47,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
     zalloc.allocator = gpa;
     zalloc.io = io;
 
-    log.info("version: {f}", .{build_options.version});
+    log.info("version: {s}", .{build_options.version});
     try server.listen(io, gpa, arena, path orelse ".", options);
 }
 

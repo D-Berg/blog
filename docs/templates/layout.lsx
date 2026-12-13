@@ -1,0 +1,113 @@
+local twig = require("twig")
+local props = ...
+
+local function NavGroups()
+    local blocks = {}
+    for _, group in ipairs(props.groups) do
+        local items = {}
+        for _, page in ipairs(group.pages) do
+            local is_active = props.active_path == page.path
+            items[#items + 1] = <li>
+                <a href={ page.path } aria-current={ is_active and "page" or false }>{ page.nav_title or page.title }</a>
+            </li>
+        end
+        blocks[#blocks + 1] = <div class="nav-group">
+            <h2 class="nav-heading">{ group.name }</h2>
+            <ul>{ items }</ul>
+        </div>
+    end
+    return blocks
+end
+
+local function Toc()
+    if not props.sections or #props.sections < 2 then
+        return nil
+    end
+    local items = {}
+    for _, section in ipairs(props.sections) do
+        items[#items + 1] = <li>
+            <a href={ "#" .. section.id }>{ section.title }</a>
+        </li>
+    end
+    return <aside class="toc" aria-label="On this page">
+        <h2>On this page</h2>
+        <ul>{ items }</ul>
+    </aside>
+end
+
+local function PageFooter()
+    if not props.prev_page and not props.next_page then
+        return nil
+    end
+    local prev_link = props.prev_page and <a class="pager-link pager-prev" href={ props.prev_page.path }>
+        <span class="pager-dir">Previous</span>
+        <span class="pager-title">{ props.prev_page.title }</span>
+    </a>
+    local next_link = props.next_page and <a class="pager-link pager-next" href={ props.next_page.path }>
+        <span class="pager-dir">Next</span>
+        <span class="pager-title">{ props.next_page.title }</span>
+    </a>
+    return <nav class="pager" aria-label="Pagination">
+        <div>{ prev_link }</div>
+        <div>{ next_link }</div>
+    </nav>
+end
+
+local initial_q = (props.query or ""):gsub("\\", "\\\\"):gsub("'", "\\'")
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={ props.description } />
+    <title>{ props.title }</title>
+    <link rel="stylesheet" href="/assets/docs.css" />
+    { twig.raw(twig.datastar()) }
+    <script src="/assets/docs.js" defer></script>
+</head>
+<body data-signals={ "{q: '" .. initial_q .. "'}" }>
+    <a class="skip-link" href="#content">Skip to content</a>
+
+    <header class="topbar">
+        <div class="topbar-inner">
+            <a class="brand" href="/">Twig</a>
+            <div class="search-wrap">
+                <form class="search-form" action="/search" method="get" role="search">
+                    <label class="sr-only" for="docs-search">Search documentation</label>
+                    <input
+                        id="docs-search"
+                        type="search"
+                        name="q"
+                        value={ props.query or "" }
+                        placeholder="Search documentation"
+                        autocomplete="off"
+                        data-bind="q"
+                        data-on:input="@get('/search/results')"
+                    />
+                </form>
+                <div id="live-search" class="live-search" hidden></div>
+            </div>
+        </div>
+    </header>
+
+    <details class="mobile-nav">
+        <summary>Navigation</summary>
+        <nav aria-label="Documentation">{ NavGroups() }</nav>
+    </details>
+
+    <div class="shell">
+        <nav class="sidebar" aria-label="Documentation">
+            { NavGroups() }
+        </nav>
+
+        <main id="content" class="content" tabindex="-1">
+            { twig.raw(props.body_html) }
+            { PageFooter() }
+        </main>
+
+        { Toc() }
+    </div>
+</body>
+</html>
+</>

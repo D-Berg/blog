@@ -1,0 +1,56 @@
+local props = ...
+local query = props.query or ""
+local results = props.results or {}
+
+local function ResultList()
+    local items = {}
+    for _, item in ipairs(results) do
+        items[#items + 1] = <li>
+            <a class="search-result" href={ item.href }>
+                <span class="search-result-title">{ item.section_title }</span>
+                <span class="search-result-page">{ item.page_title }</span>
+                <span class="search-result-snippet">{ item.snippet }</span>
+            </a>
+        </li>
+    end
+    return <ul class="search-results">{ items }</ul>
+end
+
+if props.mode == "live" then
+    if query == "" then
+        return <div id="live-search" class="live-search" hidden></div>
+    end
+    if #results == 0 then
+        return <div id="live-search" class="live-search" role="region" aria-label="Search results">
+            <p class="search-empty">No matches for "{ query }".</p>
+        </div>
+    end
+    return <div id="live-search" class="live-search" role="region" aria-label="Search results">
+        { ResultList() }
+    </div>
+end
+
+local body
+if query == "" then
+    body = <p class="search-empty">Enter a search term to look up routes, template syntax, configuration fields, or API functions.</p>
+elseif #results == 0 then
+    body = <p class="search-empty">No sections matched "{ query }".</p>
+else
+    local count_label = #results == 1 and "1 matching section" or (#results .. " matching sections")
+    body = <>
+        <p class="search-count">{ count_label }</p>
+        { ResultList() }
+    </>
+end
+
+return <article class="doc-article">
+    <header class="doc-header">
+        <h1>Search</h1>
+        <form class="search-page-form" action="/search" method="get" role="search">
+            <label class="sr-only" for="page-search-input">Search documentation</label>
+            <input id="page-search-input" type="search" name="q" value={ query } placeholder="Search documentation" />
+            <button type="submit">Search</button>
+        </form>
+    </header>
+    { body }
+</article>

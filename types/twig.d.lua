@@ -44,9 +44,34 @@ function datastar.signals(request) end
 ---@return Twig.Stream
 function datastar.stream(callback) end
 
+---@class Twig.Logger
+---@overload fun(...: any)
+local logger = {}
+
+---Log a debug message (emitted only when running with --debug).
+---@param ... any
+function logger.debug(...) end
+
+---Log an informational message.
+---@param ... any
+function logger.info(...) end
+
+---Log a warning message.
+---@param ... any
+function logger.warn(...) end
+
+---Log an error message.
+---@param ... any
+function logger.error(...) end
+
+---Alias for twig.log.error.
+---@param ... any
+function logger.err(...) end
+
 ---@class Twig
 ---@field json_null Twig.JsonNull Sentinel for a JSON null in Datastar signals.
 ---@field datastar Twig.Datastar Bundled Datastar helpers.
+---@field log Twig.Logger Site logger (callable as info, or via .debug, .info, .warn, .error, .err).
 local twig = {}
 
 ---Register a route for an HTTP method.

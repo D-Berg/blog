@@ -6,6 +6,7 @@ const zalloc = @import("zalloc");
 const server = @import("server.zig");
 
 const log = std.log.scoped(.server);
+const twig_types = @embedFile("twig.d.lua");
 
 pub const std_options: std.Options = .{
     .log_level = switch (builtin.mode) {
@@ -32,6 +33,13 @@ pub fn main(init: std.process.Init) !void {
             options.watch = true;
         } else if (parse_options and std.mem.eql(u8, arg, "--debug")) {
             options.debug = true;
+        } else if (parse_options and std.mem.eql(u8, arg, "--types")) {
+            var stdout_buf: [4096]u8 = undefined;
+            var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
+            const stdout = &stdout_writer.interface;
+            try stdout.writeAll(twig_types);
+            try stdout.flush();
+            return;
         } else if (parse_options and (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-v"))) {
             var stdout_buf: [64]u8 = undefined;
             var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buf);
@@ -40,10 +48,10 @@ pub fn main(init: std.process.Init) !void {
             try stdout.flush();
             return;
         } else if (parse_options and (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))) {
-            std.debug.print("Usage: twig [--watch] [--debug] [--version] [site-directory]\n", .{});
+            std.debug.print("Usage: twig [--watch] [--debug] [--types] [--version] [site-directory]\n", .{});
             return;
         } else if (path != null or (parse_options and std.mem.startsWith(u8, arg, "-"))) {
-            log.err("Unexpected argument '{s}'. Usage: twig [--watch] [--debug] [--version] [site-directory]", .{arg});
+            log.err("Unexpected argument '{s}'. Usage: twig [--watch] [--debug] [--types] [--version] [site-directory]", .{arg});
             return error.InvalidArgument;
         } else {
             path = arg;

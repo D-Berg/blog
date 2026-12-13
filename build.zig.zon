@@ -1,6 +1,6 @@
 .{
     .name = .twig,
-    .version = "0.0.0",
+    .version = "0.1.0",
     .fingerprint = 0xf34eb21797d95cb2,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
@@ -27,5 +27,6 @@
         "build.zig.zon",
         "include",
         "src",
+        "types",
     },
 }

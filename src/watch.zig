@@ -17,11 +17,16 @@ pub fn deinit(self: *Watcher) void {
     self.snapshot.deinit();
 }
 
+const Change = struct {
+    path: []const u8,
+    extra: usize,
+};
+
 pub fn run(self: *Watcher, io: Io, revision: *Revision) Io.Cancelable!void {
     var last_error: ?anyerror = null;
     while (true) {
         try io.sleep(.fromMilliseconds(250), .awake);
-        const changed = self.scan(io) catch |err| {
+        var next = Snapshot.read(io, self.snapshot.arena.child_allocator, self.path) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             if (last_error == null or last_error.? != err) {
                 log.warn("Could not scan {s} for changes: {t}", .{ self.path, err });
@@ -30,11 +35,63 @@ pub fn run(self: *Watcher, io: Io, revision: *Revision) Io.Cancelable!void {
             continue;
         };
         last_error = null;
-        if (changed) {
-            log.info("files changed, reloading {s}", .{self.path});
+        if (detectChange(&self.snapshot, &next)) |change| {
+            if (std.mem.eql(u8, change.path, ".")) {
+                log.info("detected change in '{s}', reloading", .{self.path});
+            } else if (change.extra == 0) {
+                log.info("detected change in '{s}', reloading", .{change.path});
+            } else {
+                log.info("detected change in '{s}' (+{d} more), reloading", .{ change.path, change.extra });
+            }
+            self.snapshot.deinit();
+            self.snapshot = next;
             _ = revision.fetchAdd(1, .release);
+        } else {
+            next.deinit();
         }
     }
+}
+
+fn detectChange(old: *const Snapshot, new: *const Snapshot) ?Change {
+    var file_path: ?[]const u8 = null;
+    var file_count: usize = 0;
+    var dir_path: ?[]const u8 = null;
+    var dir_count: usize = 0;
+
+    var new_it = new.paths.iterator();
+    while (new_it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const changed = if (old.paths.get(key)) |prev|
+            !std.meta.eql(prev, entry.value_ptr.*)
+        else
+            true;
+        if (!changed or std.mem.eql(u8, key, ".")) continue;
+        if (entry.value_ptr.kind == .directory) {
+            if (dir_path == null) dir_path = key;
+            dir_count += 1;
+        } else {
+            if (file_path == null) file_path = key;
+            file_count += 1;
+        }
+    }
+
+    var old_it = old.paths.iterator();
+    while (old_it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (new.paths.contains(key) or std.mem.eql(u8, key, ".")) continue;
+        if (entry.value_ptr.kind == .directory) {
+            if (dir_path == null) dir_path = key;
+            dir_count += 1;
+        } else {
+            if (file_path == null) file_path = key;
+            file_count += 1;
+        }
+    }
+
+    if (file_path) |path| return .{ .path = path, .extra = file_count - 1 };
+    if (dir_path) |path| return .{ .path = path, .extra = dir_count - 1 };
+    if (!old.eql(new)) return .{ .path = ".", .extra = 0 };
+    return null;
 }
 
 fn scan(self: *Watcher, io: Io) !bool {

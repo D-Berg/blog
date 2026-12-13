@@ -38,6 +38,7 @@ const Site = struct {
     chunk_name: [:0]const u8,
     initial_script: []const u8,
     debug: bool,
+    color: bool = false,
     revision: Watcher.Revision = .init(0),
     streams: StreamBudget = .{},
 };
@@ -66,6 +67,7 @@ pub fn listen(
         .chunk_name = try std.fmt.allocPrintSentinel(arena, "@{s}", .{main_lua_path}, 0),
         .initial_script = &.{},
         .debug = options.debug,
+        .color = options.debug and (Io.File.stderr().isTty(io) catch false),
     };
     var config: Config = .{ .addr = "127.0.0.1", .port = 8000 };
 
@@ -146,6 +148,7 @@ pub fn listen(
     site.initial_script = main_lua_compiled_writer.written();
     var watch_task = if (watcher) |*w| try io.concurrent(Watcher.run, .{ w, io, &site.revision }) else null;
     defer if (watch_task) |*task| task.cancel(io) catch {};
+    if (options.debug) log.info("debug mode: on", .{});
     if (watch) log.info("watching {s} for file changes", .{path});
 
     const address = try net.IpAddress.parseIp4(config.addr, config.port);
@@ -307,7 +310,7 @@ fn workerInner(
         var writer = stream.writer(io, &write_buf);
         const out = &writer.interface;
 
-        handleConnection(io, &arena_impl, site, &worker.?, in, out) catch |err| switch (err) {
+        handleConnection(io, &arena_impl, site, &worker.?, stream.socket.address, in, out) catch |err| switch (err) {
             error.WriteFailed => try io.checkCancel(),
             else => return err,
         };
@@ -365,7 +368,7 @@ const LuaSite = struct {
         errdefer gpa.destroy(self);
         self.* = .{
             .lua = .{ .gpa = gpa },
-            .ctx = .{ .gpa = gpa, .io = io, .site_path = site.path, .router = &self.router },
+            .ctx = .{ .gpa = gpa, .io = io, .site_path = site.path, .router = &self.router, .debug = site.debug },
         };
 
         const lua = &self.lua;
@@ -433,11 +436,17 @@ const LuaSite = struct {
     }
 };
 
+const DispatchResult = struct {
+    status: std.http.Status,
+    close: bool = false,
+};
+
 fn handleConnection(
     io: Io,
     arena_impl: *std.heap.ArenaAllocator,
     site: *Site,
     worker: *WorkerSite,
+    peer: net.IpAddress,
     in: *Io.Reader,
     out: *Io.Writer,
 ) !void {
@@ -467,6 +476,10 @@ fn handleConnection(
             }
         };
 
+        const method = req.head.method;
+        const version = req.head.version;
+        const target = if (site.debug) try arena.dupe(u8, req.head.target) else "";
+
         const request = http.Request.read(io, arena, &req) catch |err| {
             try io.checkCancel();
             const status: std.http.Status = switch (err) {
@@ -479,11 +492,77 @@ fn handleConnection(
             // The unread body belongs to this connection. Send a final response and close it.
             req.head.expect = null;
             try respondText(&req, status, false);
+            if (site.debug) logRequest(io, site.color, peer, method, target, version, status);
             return;
         };
 
-        if (try dispatch(io, arena, site, worker, &req, request)) return;
+        const result = try dispatch(io, arena, site, worker, &req, request);
+        if (site.debug) logRequest(io, site.color, peer, method, target, version, result.status);
+        if (result.close) return;
         if (!req.head.keep_alive or server.reader.state != .ready) return;
+    }
+}
+
+fn formatHost(buf: []u8, peer: net.IpAddress) []const u8 {
+    return switch (peer) {
+        .ip4 => |ip4| std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{
+            ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3],
+        }) catch "-",
+        .ip6 => std.fmt.bufPrint(buf, "{f}", .{peer}) catch "-",
+    };
+}
+
+fn formatTimestamp(buf: []u8, unix_seconds: i64) []const u8 {
+    const epoch_seconds: std.time.epoch.EpochSeconds = .{ .secs = if (unix_seconds > 0) @intCast(unix_seconds) else 0 };
+    const year_day = epoch_seconds.getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_seconds = epoch_seconds.getDaySeconds();
+    const month_names = [_][]const u8{
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    };
+    const month = month_names[month_day.month.numeric() - 1];
+    return std.fmt.bufPrint(buf, "{d:0>2}/{s}/{d:0>4} {d:0>2}:{d:0>2}:{d:0>2}", .{
+        month_day.day_index + 1,
+        month,
+        year_day.year,
+        day_seconds.getHoursIntoDay(),
+        day_seconds.getMinutesIntoHour(),
+        day_seconds.getSecondsIntoMinute(),
+    }) catch "-";
+}
+
+fn logRequest(
+    io: Io,
+    color: bool,
+    peer: net.IpAddress,
+    method: std.http.Method,
+    target: []const u8,
+    version: std.http.Version,
+    status: std.http.Status,
+) void {
+    var peer_buf: [64]u8 = undefined;
+    const host = formatHost(&peer_buf, peer);
+    var time_buf: [32]u8 = undefined;
+    const timestamp = formatTimestamp(&time_buf, Io.Timestamp.now(io, .real).toSeconds());
+    const code = @backingInt(status);
+
+    if (color) {
+        const ansi = if (code >= 500)
+            "\x1b[1;31m"
+        else if (code >= 400)
+            "\x1b[33m"
+        else if (code >= 300)
+            "\x1b[36m"
+        else
+            "\x1b[32m";
+        log.info("{s} - - [{s}] \"{s}{t} {s} {t}\x1b[0m\" {s}{d}\x1b[0m -", .{
+            host, timestamp, ansi, method, target, version, ansi, code,
+        });
+    } else {
+        log.info("{s} - - [{s}] \"{t} {s} {t}\" {d} -", .{
+            host, timestamp, method, target, version, code,
+        });
     }
 }
 
@@ -494,7 +573,7 @@ fn dispatch(
     worker: *WorkerSite,
     req: *std.http.Server.Request,
     request: http.Request,
-) !bool {
+) !DispatchResult {
     if (std.mem.eql(u8, request.path, datastar_path)) {
         if (request.method == .GET or request.method == .HEAD) {
             try req.respond(datastar_bundle, .{
@@ -503,10 +582,10 @@ fn dispatch(
                     .{ .name = "Cache-Control", .value = "public, max-age=31536000, immutable" },
                 },
             });
-        } else {
-            try respondMethodNotAllowed(req, "GET, HEAD");
+            return .{ .status = .ok };
         }
-        return false;
+        try respondMethodNotAllowed(req, "GET, HEAD");
+        return .{ .status = .method_not_allowed };
     }
 
     try worker.refresh(site);
@@ -520,7 +599,7 @@ fn dispatch(
                 .status = .not_found,
                 .extra_headers = &.{.{ .name = "Content-Type", .value = "text/html; charset=utf-8" }},
             });
-            return false;
+            return .{ .status = .not_found };
         },
         .method_not_allowed => |methods| {
             var allow: std.ArrayList(u8) = .empty;
@@ -530,7 +609,7 @@ fn dispatch(
                 try allow.appendSlice(arena, @tagName(method));
             }
             try respondMethodNotAllowed(req, allow.items);
-            return false;
+            return .{ .status = .method_not_allowed };
         },
     };
 
@@ -541,7 +620,7 @@ fn dispatch(
     request.pushLua(arena, lua, params) catch |err| switch (err) {
         error.InvalidEncoding, error.InvalidSignals => {
             try respondText(req, .bad_request, true);
-            return false;
+            return .{ .status = .bad_request };
         },
         else => return err,
     };
@@ -549,7 +628,7 @@ fn dispatch(
     lua.pcall(1, 1, traceback) catch {
         try io.checkCancel();
         try error_page.respond(req, request.path, worker.active.ctx.gpa, site.debug, luaErrorMessage(lua));
-        return false;
+        return .{ .status = .internal_server_error };
     };
 
     if (lua.typeOf(-1) == .function) {
@@ -559,7 +638,7 @@ fn dispatch(
                 .keep_alive = false,
                 .transfer_encoding = .chunked,
             });
-            return true;
+            return .{ .status = .ok, .close = true };
         }
 
         if (!site.streams.acquire()) {
@@ -567,11 +646,11 @@ fn dispatch(
                 .status = .service_unavailable,
                 .extra_headers = &.{.{ .name = "Retry-After", .value = "1" }},
             });
-            return false;
+            return .{ .status = .service_unavailable };
         }
         defer _ = site.streams.active.fetchSub(1, .monotonic);
         try respondDatastarStream(io, req, lua);
-        return true;
+        return .{ .status = .ok, .close = true };
     }
 
     const response = http.Response.fromLua(lua, arena, request.path) catch |err| switch (err) {
@@ -579,11 +658,11 @@ fn dispatch(
         else => {
             const message = try std.fmt.allocPrint(arena, "Invalid Twig handler response: {t}", .{err});
             try error_page.respond(req, request.path, worker.active.ctx.gpa, site.debug, message);
-            return false;
+            return .{ .status = .internal_server_error };
         },
     };
     try response.send(req);
-    return false;
+    return .{ .status = response.status };
 }
 
 fn respondText(req: *std.http.Server.Request, status: std.http.Status, keep_alive: bool) !void {
@@ -715,6 +794,7 @@ const LuaContext = struct {
     io: Io,
     site_path: []const u8,
     router: *Router,
+    debug: bool = false,
     traceback: ?zlua.Idx = null,
 };
 
@@ -726,9 +806,24 @@ fn pushTraceback(lua: *const zlua.State, reference: ?zlua.Idx) zlua.Idx {
 // TODO: better error handling instead of panicking
 fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch |err| {
+        lua.Lerror("%s", .{@errorName(err).ptr});
+    };
 
     lua.loadBuffer(
-        \\local M = table.create(0, 8)
+        \\local emit_log = ...
+        \\local function format_log(...)
+        \\  local count = select("#", ...)
+        \\  if count == 0 then return "" end
+        \\  if count == 1 then return tostring(...) end
+        \\  local parts = table.create(count, 0)
+        \\  for i = 1, count do
+        \\    parts[i] = tostring(select(i, ...))
+        \\  end
+        \\  return table.concat(parts, " ")
+        \\end
+        \\
+        \\local M = table.create(0, 9)
         \\M.get = function(path, handler)
         \\  return M.route(path, "GET", handler)
         \\end
@@ -747,16 +842,27 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
         \\  end,
         \\}
         \\
+        \\local logger = {
+        \\  error = function(...) emit_log(0, format_log(...)) end,
+        \\  warn = function(...) emit_log(1, format_log(...)) end,
+        \\  info = function(...) emit_log(2, format_log(...)) end,
+        \\  debug = function(...) emit_log(3, format_log(...)) end,
+        \\}
+        \\logger.err = logger.error
+        \\M.log = setmetatable(logger, {
+        \\  __call = function(_, ...)
+        \\    emit_log(2, format_log(...))
+        \\  end,
+        \\})
+        \\
         \\return M
     , "@twig.lua") catch |err| @panic(@errorName(err));
 
-    lua.pcall(0, 1, 0) catch |err| @panic(@errorName(err));
+    lua.pushLightUserdata(ctx);
+    lua.pushCClosure(twig_log, 1);
+    lua.pcall(1, 1, 0) catch |err| @panic(@errorName(err));
 
     const twig = lua.getTop();
-
-    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch |err| {
-        lua.Lerror("%s", .{@errorName(err).ptr});
-    };
 
     lua.pushLightUserdata(ctx);
     lua.pushCClosure(twig_register_route, 1);
@@ -784,6 +890,21 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.pop(1);
 
     return 1;
+}
+
+fn twig_log(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch @panic("invalid twig context");
+    const level = lua.checkInteger(1);
+    const message = lua.checkLString(2);
+    switch (level) {
+        0 => std.log.defaultLog(.err, .site, "{s}", .{message}),
+        1 => std.log.defaultLog(.warn, .site, "{s}", .{message}),
+        2 => std.log.defaultLog(.info, .site, "{s}", .{message}),
+        3 => if (ctx.debug) std.log.defaultLog(.debug, .site, "{s}", .{message}),
+        else => lua.Lerror("invalid log level", .{}),
+    }
+    return 0;
 }
 
 fn twig_datastar_script(s: ?*zlua.LuaState) callconv(.c) c_int {
@@ -1015,4 +1136,14 @@ test "LSX escapes interpolated text and attributes while preserving trusted mark
             "<p title=\"A &amp; B\"></p><p class=\"&quot;A &amp; B&quot; &lt; C\"></p><em>trusted</em>",
         lua.toLString(-1),
     );
+}
+
+test "debug access log formats IPv4 host and timestamp" {
+    var host_buf: [64]u8 = undefined;
+    const addr = try net.IpAddress.parseIp4("127.0.0.1", 54321);
+    try std.testing.expectEqualStrings("127.0.0.1", formatHost(&host_buf, addr));
+
+    var time_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("01/Jan/1970 00:00:00", formatTimestamp(&time_buf, 0));
+    try std.testing.expectEqualStrings("13/Dec/2026 09:15:42", formatTimestamp(&time_buf, 1797153342));
 }

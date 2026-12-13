@@ -88,6 +88,9 @@ fn makeModule(
     exe_mod.addAnonymousImport("etlua", .{
         .root_source_file = etlua.path("etlua.lua"),
     });
+    exe_mod.addAnonymousImport("twig.d.lua", .{
+        .root_source_file = b.path("types/twig.d.lua"),
+    });
 
     const md4c_dep = b.dependency("md4c", .{});
     const md4c_h = b.addTranslateC(.{
@@ -198,7 +201,7 @@ fn getJjVersion(b: *std.Build, repo_root: []const u8, version: []const u8) !?[]c
         .{ .cwd = .{ .path = repo_root }, .stderr_behavior = .ignore },
     )) {
         .success => |output| output,
-        else => return b.fmt("{s}+{s}", .{ version, commit_id }),
+        else => "",
     };
 
     var tagged_ancestor: ?[]const u8 = null;
@@ -212,34 +215,37 @@ fn getJjVersion(b: *std.Build, repo_root: []const u8, version: []const u8) !?[]c
         } else |_| {}
     }
 
-    const ancestor_tag = tagged_ancestor orelse return b.fmt("{s}+{s}", .{ version, commit_id });
-
-    const height_rev = tag_rev ++ ".." ++ target_rev;
+    const height_rev = if (tagged_ancestor != null)
+        tag_rev ++ ".." ++ target_rev
+    else
+        "root().." ++ target_rev;
     const height_output = switch (b.runFallible(
         &.{ "jj", "-R", ".", "--no-pager", "--ignore-working-copy", "log", "-r", height_rev, "--no-graph", "-T", "\"x\\n\"" },
         .{ .cwd = .{ .path = repo_root }, .stderr_behavior = .ignore },
     )) {
         .success => |output| output,
-        else => return b.fmt("{s}+{s}", .{ version, commit_id }),
+        else => return b.fmt("{s}-dev+{s}", .{ version, commit_id }),
     };
 
     const commit_height = std.mem.count(u8, height_output, "\n");
-    if (commit_height == 0) {
-        if (!std.mem.eql(u8, ancestor_tag, version)) {
+    if (tagged_ancestor) |ancestor_tag| {
+        if (commit_height == 0) {
+            if (!std.mem.eql(u8, ancestor_tag, version)) {
+                std.debug.panic(
+                    "twig version '{s}' does not match tag '{s}'\n",
+                    .{ version, ancestor_tag },
+                );
+            }
+            return version;
+        }
+
+        const sem_ver = try std.SemanticVersion.parse(version);
+        if (sem_ver.order(ancestor_ver) == .lt) {
             std.debug.panic(
-                "twig version '{s}' does not match tag '{s}'\n",
-                .{ version, ancestor_tag },
+                "version '{f}' must be greater or equal to tagged ancestor '{f}'\n",
+                .{ sem_ver, ancestor_ver },
             );
         }
-        return version;
-    }
-
-    const sem_ver = try std.SemanticVersion.parse(version);
-    if (sem_ver.order(ancestor_ver) == .lt) {
-        std.debug.panic(
-            "version '{f}' must be greater or equal to tagged ancestor '{f}'\n",
-            .{ sem_ver, ancestor_ver },
-        );
     }
 
     return b.fmt("{s}-dev.{d}+{s}", .{ version, commit_height, commit_id });
@@ -261,7 +267,16 @@ fn getGitVersion(b: *std.Build, repo_root: []const u8, version: []const u8) ![]c
             };
             const hash = std.mem.trim(u8, hash_untrimmed, " \n\r");
             if (hash.len == 0) return version;
-            return b.fmt("{s}+{s}", .{ version, hash });
+            const count_untrimmed = switch (b.runFallible(
+                &.{ "git", "--git-dir", ".git", "rev-list", "--count", "HEAD" },
+                .{ .cwd = .{ .path = repo_root }, .stderr_behavior = .ignore },
+            )) {
+                .success => |output| output,
+                else => return b.fmt("{s}-dev+{s}", .{ version, hash }),
+            };
+            const count = std.mem.trim(u8, count_untrimmed, " \n\r");
+            if (count.len == 0) return b.fmt("{s}-dev+{s}", .{ version, hash });
+            return b.fmt("{s}-dev.{s}+{s}", .{ version, count, hash });
         },
     };
 

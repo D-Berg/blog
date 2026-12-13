@@ -279,15 +279,16 @@ return <><!DOCTYPE html>
                     {
                         kind = "code",
                         lang = "sh",
-                        code = [[twig [--watch] [--debug] [--version] [site-directory]
-zig build run -- [--watch] [--debug] [--version] [site-directory]],
+                        code = [[twig [--watch] [--debug] [--types] [--version] [site-directory]
+zig build run -- [--watch] [--debug] [--types] [--version] [site-directory]],
                     },
                     {
                         kind = "table",
                         headers = { "Argument", "Behavior" },
                         rows = {
                             { "`--watch`", "Scans the site directory every 250 ms and reloads workers on file changes." },
-                            { "`--debug`", "Enables `--watch` and shows a read-only Lua stack traceback in the browser on HTTP 500 errors." },
+                            { "`--debug`", "Enables `--watch`, logs HTTP requests, enables `twig.log.debug`, and shows a read-only Lua stack traceback in the browser on HTTP 500 errors." },
+                            { "`--types`", "Prints the embedded `twig.d.lua` LuaLS type definitions to stdout and exits." },
                             { "`-v`, `--version`", "Prints the version string and exits." },
                             { "`-h`, `--help`", "Prints usage text and exits." },
                             { "`--`", "Stops option parsing so a site directory starting with `-` can be passed." },
@@ -960,7 +961,13 @@ end)]],
                     },
                     {
                         kind = "p",
-                        text = "For a site stored in a separate repository, copy `types/twig.d.lua` into the site's `types/` directory and add `\"./types\"` to `workspace.library` in its `.luarc.json`. Twig supplies the runtime `twig` module automatically.",
+                        text = "For a site stored in a separate repository, export the embedded definitions with `twig --types` into the site's `types/` directory and add `\"./types\"` to `workspace.library` in its `.luarc.json`. Twig supplies the runtime `twig` module automatically.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        code = [[mkdir -p types
+twig --types > types/twig.d.lua]],
                     },
                 },
             },
@@ -1101,6 +1108,15 @@ journalctl --user -u twig.service -f]],
                         details = {
                             "`patch(html, delay_ms?)`: sends a `datastar-patch-elements` event after an optional nonnegative delay in milliseconds.",
                             "Closes the stream when `callback` returns.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.log(...)",
+                        summary = "Write a site log message to the server log (`info(site): ...`). Also exposes leveled helpers `twig.log.debug(...)`, `twig.log.info(...)`, `twig.log.warn(...)`, and `twig.log.error(...)` (aliased as `twig.log.err`).",
+                        details = {
+                            "Multiple arguments are converted with `tostring` and joined with spaces.",
+                            "`twig.log.debug(...)` only emits output when the server is started with `--debug`.",
                         },
                     },
                     {

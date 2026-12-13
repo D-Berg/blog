@@ -19,7 +19,7 @@ The simple example listens on port 6969. A site needs a `main.lua` entry point. 
 
 Open the repository root in an editor configured for LuaLS. The root `.luarc.json` loads the Twig definitions so `require("twig")` resolves in Lua files and route handlers get request and response types.
 
-For a site in a separate workspace, copy [the Twig definitions](types/twig.d.lua) into the site's `types/` directory and add `"./types"` to `workspace.library` in its `.luarc.json`. Twig provides the actual module when it runs the site.
+For a site in a separate workspace, export the embedded definitions with `twig --types > types/twig.d.lua` (or copy [the Twig definitions](types/twig.d.lua)) into the site's `types/` directory and add `"./types"` to `workspace.library` in its `.luarc.json`. Twig provides the actual module when it runs the site.
 
 ## Twig demo sites
 

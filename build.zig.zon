@@ -21,6 +21,10 @@
             .url = "git+https://github.com/leafo/etlua.git#8dda2e5aeb4413446172a562a9a374b700054836",
             .hash = "N-V-__8AAMxiAACbDYqoYI7yUntSdZ8S2iRgnOXSKDVkHnjx",
         },
+        .sqlite3 = .{
+            .url = "https://sqlite.org/2026/sqlite-autoconf-3550000.tar.gz",
+            .hash = "N-V-__8AAO-YygBFgwRAcpxN-_iJL8tKhxAkI-a62VlS2HTE",
+        },
     },
     .paths = .{
         "build.zig",

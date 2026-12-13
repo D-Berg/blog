@@ -1,0 +1,1533 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const zlua = @import("zlua");
+const lsx = @import("lsx.zig");
+
+const twig_types = @embedFile("twig.d.lua");
+
+const CompletionItem = struct {
+    label: []const u8,
+    kind: u8,
+    detail: []const u8,
+    doc: []const u8,
+};
+
+const twig_root_items = [_]CompletionItem{
+    .{ .label = "raw", .kind = 3, .detail = "twig.raw(html: string): Twig.RawHtml", .doc = "Wrap trusted HTML so LSX renders it without escaping." },
+    .{ .label = "render", .kind = 3, .detail = "twig.render(path: string, props?: table): string", .doc = "Compile and render a site-relative `.lsx` template to an HTML string." },
+    .{ .label = "datastar", .kind = 9, .detail = "Twig.Datastar", .doc = "Bundled Datastar helpers (`script`, `signals`, `stream`)." },
+    .{ .label = "db", .kind = 9, .detail = "Twig.DbModule", .doc = "Embedded SQLite3 and PostgreSQL database client (`open`, `null`)." },
+    .{ .label = "log", .kind = 9, .detail = "Twig.Logger", .doc = "Site logger (callable as info, or via `.debug`, `.info`, `.warn`, `.error`, `.err`)." },
+    .{ .label = "get", .kind = 3, .detail = "twig.get(path, handler)", .doc = "Register a GET (and fallback HEAD) route handler." },
+    .{ .label = "post", .kind = 3, .detail = "twig.post(path, handler)", .doc = "Register a POST route handler." },
+    .{ .label = "route", .kind = 3, .detail = "twig.route(path, method, handler)", .doc = "Register a handler for a path pattern and HTTP method." },
+    .{ .label = "static", .kind = 3, .detail = "twig.static(prefix, directory)", .doc = "Serve static files from a site-relative directory under a URL prefix." },
+    .{ .label = "json_null", .kind = 21, .detail = "Twig.JsonNull", .doc = "Sentinel representing JSON `null` in decoded Datastar signals." },
+};
+
+const datastar_items = [_]CompletionItem{
+    .{ .label = "script", .kind = 3, .detail = "twig.datastar.script(): string", .doc = "Return the `<script type=\"module\">` tag for Twig's bundled Datastar v1.0.5 client." },
+    .{ .label = "signals", .kind = 3, .detail = "twig.datastar.signals(request): Twig.Signals?", .doc = "Read decoded signals from a Datastar request, or `nil` for ordinary requests." },
+    .{ .label = "stream", .kind = 3, .detail = "twig.datastar.stream(callback): Twig.Stream", .doc = "Create an SSE response stream emitting `datastar-patch-elements` events." },
+};
+
+const db_items = [_]CompletionItem{
+    .{ .label = "open", .kind = 3, .detail = "twig.db.open(dsn: string): Twig.Db", .doc = "Open a SQLite3 database path/`:memory:` or PostgreSQL `postgres://` URL." },
+    .{ .label = "null", .kind = 21, .detail = "Twig.DbNull", .doc = "Sentinel for binding explicit SQL `NULL` inside parameter tables." },
+};
+
+const log_items = [_]CompletionItem{
+    .{ .label = "debug", .kind = 3, .detail = "twig.log.debug(...)", .doc = "Log a debug message (shown only when running with `--debug`)." },
+    .{ .label = "info", .kind = 3, .detail = "twig.log.info(...)", .doc = "Log an informational message (`info(site): ...`)." },
+    .{ .label = "warn", .kind = 3, .detail = "twig.log.warn(...)", .doc = "Log a warning message (`warning(site): ...`)." },
+    .{ .label = "error", .kind = 3, .detail = "twig.log.error(...)", .doc = "Log an error message (`error(site): ...`)." },
+    .{ .label = "err", .kind = 3, .detail = "twig.log.err(...)", .doc = "Alias for `twig.log.error`." },
+};
+
+const html_tags = [_][]const u8{
+    "a",      "article",  "aside",   "body",   "br",     "button", "code",   "dd",
+    "details","div",      "dl",      "dt",     "em",     "footer", "form",   "h1",
+    "h2",     "h3",       "h4",      "h5",     "h6",     "head",   "header", "hr",
+    "html",   "img",      "input",   "label",  "li",     "link",   "main",   "meta",
+    "nav",    "ol",       "option",  "p",      "pre",    "script", "section","select",
+    "span",   "strong",   "style",   "summary","table",  "tbody",  "td",     "textarea",
+    "th",     "thead",    "title",   "tr",     "ul",
+};
+
+const attr_items = [_]CompletionItem{
+    .{ .label = "class", .kind = 10, .detail = "HTML attribute", .doc = "Space-separated class list (also accepts a Lua array of strings in LSX)." },
+    .{ .label = "id", .kind = 10, .detail = "HTML attribute", .doc = "Unique element identifier (used by Datastar morphing)." },
+    .{ .label = "href", .kind = 10, .detail = "HTML attribute", .doc = "Destination URL for links." },
+    .{ .label = "src", .kind = 10, .detail = "HTML attribute", .doc = "Resource URL." },
+    .{ .label = "type", .kind = 10, .detail = "HTML attribute", .doc = "Input, button, or script type." },
+    .{ .label = "name", .kind = 10, .detail = "HTML attribute", .doc = "Form field or metadata name." },
+    .{ .label = "value", .kind = 10, .detail = "HTML attribute", .doc = "Form control value." },
+    .{ .label = "placeholder", .kind = 10, .detail = "HTML attribute", .doc = "Placeholder text for inputs." },
+    .{ .label = "action", .kind = 10, .detail = "HTML attribute", .doc = "Form submission URL." },
+    .{ .label = "method", .kind = 10, .detail = "HTML attribute", .doc = "HTTP method for form submission." },
+    .{ .label = "rel", .kind = 10, .detail = "HTML attribute", .doc = "Relationship for `<link>` or `<a>`." },
+    .{ .label = "alt", .kind = 10, .detail = "HTML attribute", .doc = "Alternative text for images." },
+    .{ .label = "role", .kind = 10, .detail = "ARIA attribute", .doc = "ARIA landmark or widget role." },
+    .{ .label = "tabindex", .kind = 10, .detail = "HTML attribute", .doc = "Keyboard focus order." },
+    .{ .label = "hidden", .kind = 10, .detail = "Boolean attribute", .doc = "Hides the element." },
+    .{ .label = "disabled", .kind = 10, .detail = "Boolean attribute", .doc = "Disables a form control." },
+    .{ .label = "required", .kind = 10, .detail = "Boolean attribute", .doc = "Marks a form input as required." },
+    .{ .label = "aria-label", .kind = 10, .detail = "ARIA attribute", .doc = "Accessible label string." },
+    .{ .label = "aria-current", .kind = 10, .detail = "ARIA attribute", .doc = "Indicates the current item (e.g. `\"page\"`)." },
+    .{ .label = "aria-labelledby", .kind = 10, .detail = "ARIA attribute", .doc = "ID of labelling element." },
+    .{ .label = "aria-live", .kind = 10, .detail = "ARIA attribute", .doc = "Live region politeness (`polite`, `assertive`)." },
+    .{ .label = "data-signals", .kind = 10, .detail = "Datastar attribute", .doc = "Declare reactive Datastar client signals (e.g. `{q: ''}`)." },
+    .{ .label = "data-bind", .kind = 10, .detail = "Datastar attribute", .doc = "Two-way bind a form input to a Datastar signal." },
+    .{ .label = "data-on:click", .kind = 10, .detail = "Datastar attribute", .doc = "Run a Datastar expression on click (e.g. `@post('/action')`)." },
+    .{ .label = "data-on:input", .kind = 10, .detail = "Datastar attribute", .doc = "Run a Datastar expression on input events." },
+    .{ .label = "data-on:submit", .kind = 10, .detail = "Datastar attribute", .doc = "Run a Datastar expression on form submit." },
+    .{ .label = "data-show", .kind = 10, .detail = "Datastar attribute", .doc = "Conditionally show or hide an element based on a signal expression." },
+    .{ .label = "data-text", .kind = 10, .detail = "Datastar attribute", .doc = "Bind element text content to a Datastar expression." },
+    .{ .label = "data-class:", .kind = 10, .detail = "Datastar attribute", .doc = "Toggle a CSS class from a Datastar expression (`data-class:active`)." },
+    .{ .label = "data-attr:", .kind = 10, .detail = "Datastar attribute", .doc = "Bind an HTML attribute from a Datastar expression (`data-attr:disabled`)." },
+    .{ .label = "data-init", .kind = 10, .detail = "Datastar attribute", .doc = "Run a Datastar expression when the element initializes." },
+    .{ .label = "data-indicator", .kind = 10, .detail = "Datastar attribute", .doc = "Signal name set to true while a Datastar request is in flight." },
+};
+
+const Diagnostic = struct {
+    line: usize,
+    col: usize,
+    message: []const u8,
+};
+
+const DocState = struct {
+    text: []u8,
+    opened_in_luals: bool = false,
+    has_lsx_error: bool = false,
+    version: i64 = 1,
+};
+
+const Shared = struct {
+    io: Io,
+    gpa: Allocator,
+    client_out: *Io.Writer,
+    client_out_mutex: Io.Mutex = .init,
+    luals_in: ?*Io.Writer = null,
+    luals_in_mutex: Io.Mutex = .init,
+    docs_mutex: Io.Mutex = .init,
+    docs: std.StringHashMapUnmanaged(DocState) = .empty,
+    has_luarc: bool = false,
+    fallback_types_dir: ?[]u8 = null,
+
+    fn writeClient(self: *Shared, json_body: []const u8) !void {
+        try self.client_out_mutex.lock(self.io);
+        defer self.client_out_mutex.unlock(self.io);
+        try sendMessage(self.client_out, json_body);
+    }
+
+    fn writeLuaLs(self: *Shared, json_body: []const u8) !void {
+        const out = self.luals_in orelse return;
+        try self.luals_in_mutex.lock(self.io);
+        defer self.luals_in_mutex.unlock(self.io);
+        try sendMessage(out, json_body);
+    }
+
+    fn hasLsxError(self: *Shared, uri: []const u8) bool {
+        self.docs_mutex.lock(self.io) catch return false;
+        defer self.docs_mutex.unlock(self.io);
+        if (self.docs.get(uri)) |doc| return doc.has_lsx_error;
+        return false;
+    }
+
+    fn deinit(self: *Shared) void {
+        var it = self.docs.iterator();
+        while (it.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.text);
+        }
+        self.docs.deinit(self.gpa);
+        if (self.fallback_types_dir) |d| self.gpa.free(d);
+    }
+};
+
+pub fn run(io: Io, gpa: Allocator) !void {
+    var in_buf: [16384]u8 = undefined;
+    var out_buf: [16384]u8 = undefined;
+    var stdin_reader = Io.File.stdin().reader(io, &in_buf);
+    var stdout_writer = Io.File.stdout().writer(io, &out_buf);
+    const in = &stdin_reader.interface;
+
+    var shared: Shared = .{
+        .io = io,
+        .gpa = gpa,
+        .client_out = &stdout_writer.interface,
+    };
+    defer shared.deinit();
+
+    var luals_child: ?std.process.Child = null;
+    var luals_in_buf: [16384]u8 = undefined;
+    var luals_in_writer: ?Io.File.Writer = null;
+    var luals_reader_task: ?Io.Future(void) = null;
+    defer {
+        if (luals_child) |*child| {
+            if (shared.luals_in != null) {
+                shared.writeLuaLs("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}") catch {};
+            }
+            if (luals_reader_task) |*task| task.cancel(io);
+            child.kill(io);
+        }
+    }
+
+    var shutdown_requested = false;
+
+    while (true) {
+        var arena_impl: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+
+        const raw = readLspMessage(arena, in) catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => return err,
+        };
+
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch continue;
+        const root = switch (parsed.value) {
+            .object => |obj| obj,
+            else => continue,
+        };
+
+        const method_val = root.get("method") orelse continue;
+        const method = switch (method_val) {
+            .string => |s| s,
+            else => continue,
+        };
+        const id_val = root.get("id");
+        const params = if (root.get("params")) |p| switch (p) {
+            .object => |obj| obj,
+            else => null,
+        } else null;
+
+        if (std.mem.eql(u8, method, "initialize")) {
+            detectWorkspaceConfig(io, gpa, &shared, params);
+            if (luals_child == null) {
+                if (spawnLuaLs(io)) |child| {
+                    luals_child = child;
+                    luals_in_writer = luals_child.?.stdin.?.writer(io, &luals_in_buf);
+                    shared.luals_in = &luals_in_writer.?.interface;
+
+                    // Forward initialize to lua-language-server using a dedicated internal id (-9001).
+                    var init_msg: std.ArrayList(u8) = .empty;
+                    try init_msg.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":-9001,\"method\":\"initialize\",\"params\":");
+                    if (root.get("params")) |p_val| {
+                        try appendJsonValue(arena, &init_msg, p_val, .none);
+                    } else {
+                        try init_msg.appendSlice(arena, "{}");
+                    }
+                    try init_msg.append(arena, '}');
+                    try shared.writeLuaLs(init_msg.items);
+
+                    luals_reader_task = try io.concurrent(luaLsReaderLoop, .{ &shared, luals_child.?.stdout.? });
+                } else |_| {}
+            }
+
+            if (id_val) |id| {
+                const body =
+                    \\{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"definitionProvider":true,"referencesProvider":true,"documentSymbolProvider":true,"renameProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","]},"completionProvider":{"triggerCharacters":[".",":","<"," "]}},"serverInfo":{"name":"twig","version":"0.1.0"}}
+                ;
+                try sendClientResult(arena, &shared, id, body);
+            }
+        } else if (std.mem.eql(u8, method, "initialized")) {
+            if (shared.luals_in != null) {
+                try shared.writeLuaLs("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+            }
+        } else if (std.mem.eql(u8, method, "shutdown")) {
+            shutdown_requested = true;
+            if (shared.luals_in != null) {
+                shared.writeLuaLs("{\"jsonrpc\":\"2.0\",\"id\":-9002,\"method\":\"shutdown\",\"params\":null}") catch {};
+            }
+            if (id_val) |id| {
+                try sendClientResult(arena, &shared, id, "null");
+            }
+        } else if (std.mem.eql(u8, method, "exit")) {
+            if (shared.luals_in != null) {
+                shared.writeLuaLs("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}") catch {};
+            }
+            if (!shutdown_requested) std.process.exit(1);
+            return;
+        } else if (std.mem.eql(u8, method, "textDocument/didOpen")) {
+            if (params) |p| {
+                if (getSubObject(p, "textDocument")) |td| {
+                    const uri = getString(td, "uri") orelse continue;
+                    const text = getString(td, "text") orelse continue;
+                    const ver = getI64(td, "version") orelse 1;
+                    try handleDocUpdate(gpa, arena, &shared, uri, text, ver);
+                }
+            }
+        } else if (std.mem.eql(u8, method, "textDocument/didChange")) {
+            if (params) |p| {
+                const td = getSubObject(p, "textDocument") orelse continue;
+                const uri = getString(td, "uri") orelse continue;
+                const ver = getI64(td, "version") orelse 1;
+                const changes = p.get("contentChanges") orelse continue;
+                if (changes == .array and changes.array.items.len > 0) {
+                    const last = changes.array.items[changes.array.items.len - 1];
+                    if (last == .object) {
+                        if (getString(last.object, "text")) |text| {
+                            try handleDocUpdate(gpa, arena, &shared, uri, text, ver);
+                        }
+                    }
+                }
+            }
+        } else if (std.mem.eql(u8, method, "textDocument/didSave")) {
+            if (params) |p| {
+                const td = getSubObject(p, "textDocument") orelse continue;
+                const uri = getString(td, "uri") orelse continue;
+                if (shared.luals_in != null) {
+                    var msg: std.ArrayList(u8) = .empty;
+                    const vuri = try toVirtualLuaUri(arena, uri);
+                    try msg.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":");
+                    try appendJsonString(arena, &msg, vuri);
+                    try msg.appendSlice(arena, "}}}");
+                    shared.writeLuaLs(msg.items) catch {};
+                }
+            }
+        } else if (std.mem.eql(u8, method, "textDocument/didClose")) {
+            if (params) |p| {
+                const td = getSubObject(p, "textDocument") orelse continue;
+                const uri = getString(td, "uri") orelse continue;
+                var was_opened = false;
+                {
+                    try shared.docs_mutex.lock(io);
+                    defer shared.docs_mutex.unlock(io);
+                    if (shared.docs.fetchRemove(uri)) |kv| {
+                        was_opened = kv.value.opened_in_luals;
+                        gpa.free(kv.key);
+                        gpa.free(kv.value.text);
+                    }
+                }
+                if (was_opened and shared.luals_in != null) {
+                    var msg: std.ArrayList(u8) = .empty;
+                    const vuri = try toVirtualLuaUri(arena, uri);
+                    try msg.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":");
+                    try appendJsonString(arena, &msg, vuri);
+                    try msg.appendSlice(arena, "}}}");
+                    shared.writeLuaLs(msg.items) catch {};
+                }
+                try sendClientDiagnostics(arena, &shared, uri, null);
+            }
+        } else if (std.mem.eql(u8, method, "textDocument/completion")) {
+            if (id_val) |id| {
+                const ctx = try getDocPosContext(arena, &shared, params);
+                if (ctx) |c| {
+                    const offset = lineColToOffset(c.text, c.line, c.col);
+                    const prefix = c.text[0..offset];
+                    if (inOpenTagName(prefix) or inOpenTagAttrs(prefix)) {
+                        var result_json: std.ArrayList(u8) = .empty;
+                        try buildMarkupCompletions(arena, &result_json, c.text, offset);
+                        try sendClientResult(arena, &shared, id, result_json.items);
+                        continue;
+                    }
+                    if (shared.luals_in != null and c.opened_in_luals) {
+                        try forwardToLuaLs(arena, &shared, parsed.value);
+                        continue;
+                    }
+                    var fallback_json: std.ArrayList(u8) = .empty;
+                    try buildFallbackLuaCompletions(arena, &fallback_json, prefix);
+                    try sendClientResult(arena, &shared, id, fallback_json.items);
+                    continue;
+                }
+                try sendClientResult(arena, &shared, id, "[]");
+            }
+        } else if (std.mem.eql(u8, method, "textDocument/hover")) {
+            if (id_val) |id| {
+                const ctx = try getDocPosContext(arena, &shared, params);
+                if (ctx) |c| {
+                    const offset = lineColToOffset(c.text, c.line, c.col);
+                    if (inOpenTagAttrs(c.text[0..offset])) {
+                        const hover = try buildAttrHover(arena, c.text, offset);
+                        try sendClientResult(arena, &shared, id, hover orelse "null");
+                        continue;
+                    }
+                    if (shared.luals_in != null and c.opened_in_luals) {
+                        try forwardToLuaLs(arena, &shared, parsed.value);
+                        continue;
+                    }
+                    const hover = try buildFallbackHover(arena, c.text, offset);
+                    try sendClientResult(arena, &shared, id, hover orelse "null");
+                    continue;
+                }
+                try sendClientResult(arena, &shared, id, "null");
+            }
+        } else if (isForwardableLuaLsRequest(method)) {
+            if (id_val) |id| {
+                if (shared.luals_in != null) {
+                    try forwardToLuaLs(arena, &shared, parsed.value);
+                } else {
+                    try sendClientResult(arena, &shared, id, "null");
+                }
+            }
+        } else if (id_val) |id| {
+            try sendClientResult(arena, &shared, id, "null");
+        }
+    }
+}
+
+fn isForwardableLuaLsRequest(method: []const u8) bool {
+    return std.mem.eql(u8, method, "textDocument/definition") or
+        std.mem.eql(u8, method, "textDocument/typeDefinition") or
+        std.mem.eql(u8, method, "textDocument/signatureHelp") or
+        std.mem.eql(u8, method, "textDocument/references") or
+        std.mem.eql(u8, method, "textDocument/documentSymbol") or
+        std.mem.eql(u8, method, "textDocument/rename");
+}
+
+fn spawnLuaLs(io: Io) !std.process.Child {
+    return std.process.spawn(io, .{
+        .argv = &.{"lua-language-server"},
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+}
+
+fn detectWorkspaceConfig(io: Io, gpa: Allocator, shared: *Shared, params: ?std.json.ObjectMap) void {
+    const p = params orelse return;
+    const root_uri = getString(p, "rootUri") orelse return;
+    if (!std.mem.startsWith(u8, root_uri, "file://")) return;
+    const root_path = root_uri["file://".len..];
+
+    const luarc = std.fs.path.join(gpa, &.{ root_path, ".luarc.json" }) catch return;
+    defer gpa.free(luarc);
+    const luarc_c = std.fs.path.join(gpa, &.{ root_path, ".luarc.jsonc" }) catch return;
+    defer gpa.free(luarc_c);
+
+    if (Io.Dir.cwd().statFile(io, luarc, .{}) catch null != null or
+        Io.Dir.cwd().statFile(io, luarc_c, .{}) catch null != null)
+    {
+        shared.has_luarc = true;
+        return;
+    }
+
+    // No .luarc.json in workspace: export embedded twig.d.lua so LuaLS still knows `twig.*`.
+    const types_dir = "/tmp/twig-lsp-types";
+    Io.Dir.cwd().createDirPath(io, types_dir) catch return;
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = "/tmp/twig-lsp-types/twig.d.lua", .data = twig_types }) catch return;
+    shared.fallback_types_dir = gpa.dupe(u8, types_dir) catch null;
+}
+
+fn luaLsReaderLoop(shared: *Shared, stdout_file: Io.File) void {
+    var read_buf: [16384]u8 = undefined;
+    var reader = stdout_file.reader(shared.io, &read_buf);
+    const in = &reader.interface;
+
+    while (true) {
+        var arena_impl: std.heap.ArenaAllocator = .init(shared.gpa);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+
+        const raw = readLspMessage(arena, in) catch return;
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, raw, .{}) catch continue;
+        const root = switch (parsed.value) {
+            .object => |obj| obj,
+            else => continue,
+        };
+
+        // Internal initialize / shutdown responses from LuaLS
+        if (root.get("method") == null) {
+            if (root.get("id")) |id| {
+                if (id == .integer and (id.integer == -9001 or id.integer == -9002)) {
+                    continue;
+                }
+            }
+            // Response to a forwarded client request: rewrite `.lsx.lua` -> `.lsx` and relay to client.
+            var out_buf: std.ArrayList(u8) = .empty;
+            appendJsonValue(arena, &out_buf, parsed.value, .from_virtual) catch continue;
+            shared.writeClient(out_buf.items) catch return;
+            continue;
+        }
+
+        const method_val = root.get("method").?;
+        const method = switch (method_val) {
+            .string => |s| s,
+            else => continue,
+        };
+
+        // Server-to-client requests from LuaLS must receive a response so LuaLS doesn't stall.
+        if (root.get("id")) |srv_id| {
+            if (std.mem.eql(u8, method, "workspace/configuration")) {
+                replyLuaLsConfiguration(arena, shared, srv_id, root.get("params")) catch {};
+            } else {
+                var resp: std.ArrayList(u8) = .empty;
+                resp.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":") catch continue;
+                appendJsonValue(arena, &resp, srv_id, .none) catch continue;
+                resp.appendSlice(arena, ",\"result\":null}") catch continue;
+                shared.writeLuaLs(resp.items) catch {};
+            }
+            continue;
+        }
+
+        // Notifications from LuaLS: forward diagnostics for `.lsx.lua` virtual buffers back as `.lsx`.
+        if (std.mem.eql(u8, method, "textDocument/publishDiagnostics")) {
+            const p = if (root.get("params")) |pv| switch (pv) {
+                .object => |o| o,
+                else => continue,
+            } else continue;
+            const uri = getString(p, "uri") orelse continue;
+            if (!std.mem.endsWith(u8, uri, ".lsx.lua")) continue;
+            const real_uri = uri[0 .. uri.len - ".lua".len];
+            // If Twig's own LSX transpiler already flagged a syntax error, keep that diagnostic.
+            if (shared.hasLsxError(real_uri)) continue;
+
+            var out_buf: std.ArrayList(u8) = .empty;
+            appendJsonValue(arena, &out_buf, parsed.value, .from_virtual) catch continue;
+            shared.writeClient(out_buf.items) catch return;
+        }
+    }
+}
+
+fn replyLuaLsConfiguration(arena: Allocator, shared: *Shared, id: std.json.Value, params_opt: ?std.json.Value) !void {
+    var count: usize = 1;
+    if (params_opt) |pv| {
+        if (pv == .object) {
+            if (pv.object.get("items")) |items| {
+                if (items == .array) count = items.array.items.len;
+            }
+        }
+    }
+
+    var resp: std.ArrayList(u8) = .empty;
+    try resp.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":");
+    try appendJsonValue(arena, &resp, id, .none);
+    try resp.appendSlice(arena, ",\"result\":[");
+    for (0..count) |i| {
+        if (i > 0) try resp.append(arena, ',');
+        if (!shared.has_luarc and shared.fallback_types_dir != null) {
+            try resp.appendSlice(arena, "{\"runtime\":{\"version\":\"Lua 5.5\"},\"workspace\":{\"checkThirdParty\":false,\"library\":[");
+            try appendJsonString(arena, &resp, shared.fallback_types_dir.?);
+            try resp.appendSlice(arena, "]}}");
+        } else {
+            try resp.appendSlice(arena, "{}");
+        }
+    }
+    try resp.appendSlice(arena, "]}");
+    try shared.writeLuaLs(resp.items);
+}
+
+fn handleDocUpdate(
+    gpa: Allocator,
+    arena: Allocator,
+    shared: *Shared,
+    uri: []const u8,
+    text: []const u8,
+    version: i64,
+) !void {
+    var err_offset: usize = 0;
+    const lsx_diag: ?Diagnostic = blk: {
+        const gen = lsx.transpileLSXWithOffset(arena, text, uri, &err_offset) catch |err| {
+            const lc = offsetToLineCol(text, err_offset);
+            const msg = switch (err) {
+                error.BadSyntax => "LSX syntax error",
+                error.OutOfMemory => "out of memory while parsing LSX",
+                else => @errorName(err),
+            };
+            break :blk .{ .line = lc.line, .col = lc.col, .message = msg };
+        };
+        _ = gen;
+        break :blk null;
+    };
+
+    const has_lsx_err = lsx_diag != null;
+    var opened_in_luals = false;
+    {
+        try shared.docs_mutex.lock(shared.io);
+        defer shared.docs_mutex.unlock(shared.io);
+        const duped_text = try gpa.dupe(u8, text);
+        errdefer gpa.free(duped_text);
+
+        if (shared.docs.getPtr(uri)) |existing| {
+            gpa.free(existing.text);
+            existing.text = duped_text;
+            existing.has_lsx_error = has_lsx_err;
+            existing.version = version;
+            opened_in_luals = existing.opened_in_luals;
+        } else {
+            const duped_uri = try gpa.dupe(u8, uri);
+            errdefer gpa.free(duped_uri);
+            try shared.docs.put(gpa, duped_uri, .{
+                .text = duped_text,
+                .opened_in_luals = false,
+                .has_lsx_error = has_lsx_err,
+                .version = version,
+            });
+        }
+    }
+
+    if (lsx_diag) |d| {
+        try sendClientDiagnostics(arena, shared, uri, d);
+        return;
+    }
+
+    if (shared.luals_in != null) {
+        const projected = try projectLsxToLua(arena, text);
+        const vuri = try toVirtualLuaUri(arena, uri);
+
+        var msg: std.ArrayList(u8) = .empty;
+        if (!opened_in_luals) {
+            try msg.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":");
+            try appendJsonString(arena, &msg, vuri);
+            try msg.print(arena, ",\"languageId\":\"lua\",\"version\":{d},\"text\":", .{version});
+            try appendJsonString(arena, &msg, projected);
+            try msg.appendSlice(arena, "}}}");
+            try shared.writeLuaLs(msg.items);
+
+            try shared.docs_mutex.lock(shared.io);
+            defer shared.docs_mutex.unlock(shared.io);
+            if (shared.docs.getPtr(uri)) |doc| doc.opened_in_luals = true;
+        } else {
+            try msg.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":");
+            try appendJsonString(arena, &msg, vuri);
+            try msg.print(arena, ",\"version\":{d}}},\"contentChanges\":[{{\"text\":", .{version});
+            try appendJsonString(arena, &msg, projected);
+            try msg.appendSlice(arena, "}]}}");
+            try shared.writeLuaLs(msg.items);
+        }
+        // Clear any previous LSX transpiler diagnostic while LuaLS computes Lua diagnostics.
+        try sendClientDiagnostics(arena, shared, uri, null);
+    } else {
+        // Fallback when lua-language-server is not installed: run zlua syntax check.
+        const diag = checkLsx(gpa, arena, uri, text);
+        try sendClientDiagnostics(arena, shared, uri, diag);
+    }
+}
+
+const DocPosContext = struct {
+    text: []u8,
+    line: usize,
+    col: usize,
+    opened_in_luals: bool,
+};
+
+fn getDocPosContext(arena: Allocator, shared: *Shared, params: ?std.json.ObjectMap) !?DocPosContext {
+    const p = params orelse return null;
+    const td = getSubObject(p, "textDocument") orelse return null;
+    const pos = getSubObject(p, "position") orelse return null;
+    const uri = getString(td, "uri") orelse return null;
+    const line = getUsize(pos, "line") orelse return null;
+    const col = getUsize(pos, "character") orelse return null;
+
+    try shared.docs_mutex.lock(shared.io);
+    defer shared.docs_mutex.unlock(shared.io);
+    const doc = shared.docs.get(uri) orelse return null;
+    return .{
+        .text = try arena.dupe(u8, doc.text),
+        .line = line,
+        .col = col,
+        .opened_in_luals = doc.opened_in_luals,
+    };
+}
+
+fn forwardToLuaLs(arena: Allocator, shared: *Shared, value: std.json.Value) !void {
+    var buf: std.ArrayList(u8) = .empty;
+    try appendJsonValue(arena, &buf, value, .to_virtual);
+    try shared.writeLuaLs(buf.items);
+}
+
+fn toVirtualLuaUri(arena: Allocator, uri: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, uri, ".lsx")) {
+        return std.fmt.allocPrint(arena, "{s}.lua", .{uri});
+    }
+    return uri;
+}
+
+const UriRewrite = enum { none, to_virtual, from_virtual };
+
+fn appendJsonValue(arena: Allocator, out: *std.ArrayList(u8), val: std.json.Value, rewrite: UriRewrite) !void {
+    switch (val) {
+        .null => try out.appendSlice(arena, "null"),
+        .bool => |b| try out.appendSlice(arena, if (b) "true" else "false"),
+        .integer => |n| try out.print(arena, "{d}", .{n}),
+        .float => |f| try out.print(arena, "{d}", .{f}),
+        .number_string => |s| try out.appendSlice(arena, s),
+        .string => |s| {
+            switch (rewrite) {
+                .none => try appendJsonString(arena, out, s),
+                .to_virtual => {
+                    if (std.mem.startsWith(u8, s, "file://") and std.mem.endsWith(u8, s, ".lsx")) {
+                        const v = try std.fmt.allocPrint(arena, "{s}.lua", .{s});
+                        try appendJsonString(arena, out, v);
+                    } else {
+                        try appendJsonString(arena, out, s);
+                    }
+                },
+                .from_virtual => {
+                    if (std.mem.startsWith(u8, s, "file://") and std.mem.endsWith(u8, s, ".lsx.lua")) {
+                        try appendJsonString(arena, out, s[0 .. s.len - ".lua".len]);
+                    } else {
+                        try appendJsonString(arena, out, s);
+                    }
+                },
+            }
+        },
+        .array => |arr| {
+            try out.append(arena, '[');
+            for (arr.items, 0..) |item, i| {
+                if (i > 0) try out.append(arena, ',');
+                try appendJsonValue(arena, out, item, rewrite);
+            }
+            try out.append(arena, ']');
+        },
+        .object => |obj| {
+            try out.append(arena, '{');
+            var it = obj.iterator();
+            var first = true;
+            while (it.next()) |entry| {
+                if (!first) try out.append(arena, ',');
+                first = false;
+                // Rewrite URI keys in WorkspaceEdit.changes as well.
+                const key = entry.key_ptr.*;
+                if (rewrite == .from_virtual and std.mem.startsWith(u8, key, "file://") and std.mem.endsWith(u8, key, ".lsx.lua")) {
+                    try appendJsonString(arena, out, key[0 .. key.len - ".lua".len]);
+                } else if (rewrite == .to_virtual and std.mem.startsWith(u8, key, "file://") and std.mem.endsWith(u8, key, ".lsx")) {
+                    const v = try std.fmt.allocPrint(arena, "{s}.lua", .{key});
+                    try appendJsonString(arena, out, v);
+                } else {
+                    try appendJsonString(arena, out, key);
+                }
+                try out.append(arena, ':');
+                try appendJsonValue(arena, out, entry.value_ptr.*, rewrite);
+            }
+            try out.append(arena, '}');
+        },
+    }
+}
+
+/// Projects an LSX document into a valid Lua document with EXACT 1-to-1 byte,
+/// line, and column preservation:
+/// - All Lua code outside LSX tags stays verbatim at the exact same offsets.
+/// - Each outermost LSX element/fragment becomes a Lua table `{ ... }`.
+/// - All `{ expr }` child and attribute interpolations keep `expr` verbatim at
+///   its exact offset, separated by `,` inside the table.
+/// - Capitalized custom component names (`<Notice ...>`) stay verbatim inside
+///   the table followed by `,`, so LuaLS resolves their definitions & usage.
+/// - Static HTML markup, attributes, comments, and text become spaces while
+///   preserving every `\n`.
+pub fn projectLsxToLua(arena: Allocator, source: []const u8) ![]u8 {
+    const out = try arena.alloc(u8, source.len);
+    var p: Projector = .{ .src = source, .out = out };
+    p.scanLua(false);
+    return out;
+}
+
+const Projector = struct {
+    src: []const u8,
+    out: []u8,
+    pos: usize = 0,
+
+    fn copyBytes(self: *Projector, end: usize) void {
+        const limit = @min(end, self.src.len);
+        @memcpy(self.out[self.pos..limit], self.src[self.pos..limit]);
+        self.pos = limit;
+    }
+
+    fn blankBytes(self: *Projector, end: usize) void {
+        const limit = @min(end, self.src.len);
+        while (self.pos < limit) : (self.pos += 1) {
+            self.out[self.pos] = if (self.src[self.pos] == '\n') '\n' else ' ';
+        }
+    }
+
+    fn emitByte(self: *Projector, b: u8) void {
+        if (self.pos < self.src.len) {
+            self.out[self.pos] = if (self.src[self.pos] == '\n') '\n' else b;
+            self.pos += 1;
+        }
+    }
+
+    fn scanLua(self: *Projector, stop_on_close_brace: bool) void {
+        var brace_depth: usize = 0;
+        var expr_start = true;
+
+        while (self.pos < self.src.len) {
+            const ch = self.src[self.pos];
+
+            if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') {
+                self.copyBytes(self.pos + 1);
+                continue;
+            }
+
+            // Lua comments: --[[...]] or --...
+            if (ch == '-' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '-') {
+                if (matchLongBracket(self.src, self.pos + 2)) |end| {
+                    self.copyBytes(end);
+                } else {
+                    const nl = std.mem.indexOfScalarPos(u8, self.src, self.pos + 2, '\n') orelse self.src.len;
+                    self.copyBytes(nl);
+                }
+                continue;
+            }
+
+            // Long bracket strings: [[...]] / [=[...]=]
+            if (ch == '[' and self.pos + 1 < self.src.len and (self.src[self.pos + 1] == '[' or self.src[self.pos + 1] == '=')) {
+                if (matchLongBracket(self.src, self.pos)) |end| {
+                    self.copyBytes(end);
+                    expr_start = false;
+                    continue;
+                }
+            }
+
+            // Quoted strings
+            if (ch == '"' or ch == '\'') {
+                const end = scanQuotedString(self.src, self.pos);
+                self.copyBytes(end);
+                expr_start = false;
+                continue;
+            }
+
+            // LSX expression start
+            if (expr_start and ch == '<' and isLsxStart(self.src, self.pos)) {
+                self.scanLsxOuter();
+                expr_start = false;
+                continue;
+            }
+
+            if (ch == '{') {
+                brace_depth += 1;
+                self.copyBytes(self.pos + 1);
+                expr_start = true;
+                continue;
+            }
+
+            if (ch == '}') {
+                if (stop_on_close_brace and brace_depth == 0) {
+                    return;
+                }
+                if (brace_depth > 0) brace_depth -= 1;
+                self.copyBytes(self.pos + 1);
+                expr_start = false;
+                continue;
+            }
+
+            // Identifiers & keywords
+            if (std.ascii.isAlphabetic(ch) or ch == '_') {
+                const start = self.pos;
+                var end = start + 1;
+                while (end < self.src.len and (std.ascii.isAlphanumeric(self.src[end]) or self.src[end] == '_')) end += 1;
+                const word = self.src[start..end];
+                self.copyBytes(end);
+                expr_start = isLuaExprPrefixKeyword(word);
+                continue;
+            }
+
+            // Numbers
+            if (std.ascii.isDigit(ch)) {
+                var end = self.pos + 1;
+                while (end < self.src.len and (std.ascii.isAlphanumeric(self.src[end]) or self.src[end] == '.')) end += 1;
+                self.copyBytes(end);
+                expr_start = false;
+                continue;
+            }
+
+            // Multi-char vararg `...`
+            if (ch == '.' and self.pos + 2 < self.src.len and self.src[self.pos + 1] == '.' and self.src[self.pos + 2] == '.') {
+                self.copyBytes(self.pos + 3);
+                expr_start = false;
+                continue;
+            }
+
+            // Other punctuation / operators
+            self.copyBytes(self.pos + 1);
+            expr_start = (ch != ')' and ch != ']');
+        }
+    }
+
+    fn scanLsxOuter(self: *Projector) void {
+        const start_pos = self.pos;
+        // Replace the opening `<` with `{` to form a single flattened Lua table.
+        self.scanLsxElement(true);
+        // Ensure opening byte became `{` and final byte became `}`.
+        if (start_pos < self.out.len and self.src[start_pos] == '<') {
+            self.out[start_pos] = '{';
+        }
+        if (self.pos > start_pos and self.src[self.pos - 1] == '>') {
+            self.out[self.pos - 1] = '}';
+        }
+    }
+
+    fn scanLsxElement(self: *Projector, is_outer: bool) void {
+        _ = is_outer;
+        // Fragment: <> ... </>
+        if (self.pos + 1 < self.src.len and self.src[self.pos] == '<' and self.src[self.pos + 1] == '>') {
+            self.blankBytes(self.pos + 2);
+            self.scanLsxChildren("");
+            return;
+        }
+
+        // Doctype: <!DOCTYPE ...>
+        if (self.pos + 9 <= self.src.len and std.ascii.eqlIgnoreCase(self.src[self.pos .. self.pos + 9], "<!doctype")) {
+            const gt = std.mem.indexOfScalarPos(u8, self.src, self.pos + 9, '>') orelse self.src.len - 1;
+            self.blankBytes(gt + 1);
+            return;
+        }
+
+        // Opening tag `<TagName ...>`
+        self.blankBytes(self.pos + 1); // `<`
+        const name_start = self.pos;
+        while (self.pos < self.src.len and (std.ascii.isAlphanumeric(self.src[self.pos]) or self.src[self.pos] == '_' or self.src[self.pos] == '-')) {
+            self.pos += 1;
+        }
+        const tag_name = self.src[name_start..self.pos];
+        const is_component = tag_name.len > 0 and tag_name[0] >= 'A' and tag_name[0] <= 'Z';
+        var need_comma = false;
+        if (is_component) {
+            @memcpy(self.out[name_start..self.pos], tag_name);
+            need_comma = true;
+        } else {
+            var k = name_start;
+            while (k < self.pos) : (k += 1) self.out[k] = ' ';
+        }
+
+        var self_closing = false;
+        while (self.pos < self.src.len) {
+            const ch = self.src[self.pos];
+            if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') {
+                if (need_comma and ch != '\n') {
+                    self.emitByte(',');
+                    need_comma = false;
+                } else {
+                    self.blankBytes(self.pos + 1);
+                }
+                continue;
+            }
+            if (ch == '/' and self.pos + 1 < self.src.len and self.src[self.pos + 1] == '>') {
+                if (need_comma) {
+                    self.emitByte(',');
+                    need_comma = false;
+                } else {
+                    self.blankBytes(self.pos + 1);
+                }
+                self.blankBytes(self.pos + 1); // `>` (outer caller turns final `>` into `}`)
+                self_closing = true;
+                break;
+            }
+            if (ch == '>') {
+                if (need_comma) {
+                    self.emitByte(',');
+                    need_comma = false;
+                } else {
+                    self.blankBytes(self.pos + 1);
+                }
+                break;
+            }
+            // Attribute name
+            if (std.ascii.isAlphabetic(ch) or ch == '_' or ch == ':') {
+                while (self.pos < self.src.len and (std.ascii.isAlphanumeric(self.src[self.pos]) or self.src[self.pos] == '_' or self.src[self.pos] == '-' or self.src[self.pos] == ':')) {
+                    if (need_comma) {
+                        self.emitByte(',');
+                        need_comma = false;
+                    } else {
+                        self.blankBytes(self.pos + 1);
+                    }
+                }
+                self.blankWhitespace();
+                if (self.pos < self.src.len and self.src[self.pos] == '=') {
+                    self.blankBytes(self.pos + 1);
+                    self.blankWhitespace();
+                    if (self.pos < self.src.len) {
+                        const vb = self.src[self.pos];
+                        if (vb == '"' or vb == '\'') {
+                            const end = scanQuotedString(self.src, self.pos);
+                            self.blankBytes(end);
+                        } else if (vb == '{') {
+                            self.scanLsxInterpolation();
+                        }
+                    }
+                }
+                continue;
+            }
+            self.blankBytes(self.pos + 1);
+        }
+
+        if (self_closing or isVoidElement(tag_name)) return;
+        self.scanLsxChildren(tag_name);
+    }
+
+    fn scanLsxChildren(self: *Projector, closing_tag: []const u8) void {
+        while (self.pos < self.src.len) {
+            const ch = self.src[self.pos];
+            if (ch == '<') {
+                // Closing tag `</...>` or `</>`
+                if (self.pos + 1 < self.src.len and self.src[self.pos + 1] == '/') {
+                    if (closing_tag.len == 0 and self.pos + 2 < self.src.len and self.src[self.pos + 2] == '>') {
+                        self.blankBytes(self.pos + 3);
+                        return;
+                    }
+                    const name_start = self.pos + 2;
+                    var name_end = name_start;
+                    while (name_end < self.src.len and (std.ascii.isAlphanumeric(self.src[name_end]) or self.src[name_end] == '_' or self.src[name_end] == '-')) {
+                        name_end += 1;
+                    }
+                    var gt = name_end;
+                    while (gt < self.src.len and (self.src[gt] == ' ' or self.src[gt] == '\t' or self.src[gt] == '\r' or self.src[gt] == '\n')) gt += 1;
+                    if (gt < self.src.len and self.src[gt] == '>') {
+                        const close_name = self.src[name_start..name_end];
+                        self.blankBytes(gt + 1);
+                        if (std.mem.eql(u8, close_name, closing_tag)) return;
+                        continue;
+                    }
+                }
+                // HTML comment `<!-- ... -->`
+                if (self.pos + 4 <= self.src.len and std.mem.eql(u8, self.src[self.pos .. self.pos + 4], "<!--")) {
+                    const c_end = std.mem.indexOfPos(u8, self.src, self.pos + 4, "-->");
+                    self.blankBytes(if (c_end) |e| e + 3 else self.src.len);
+                    continue;
+                }
+                if (isLsxStart(self.src, self.pos)) {
+                    self.scanLsxElement(false);
+                    continue;
+                }
+                self.blankBytes(self.pos + 1);
+            } else if (ch == '{') {
+                self.scanLsxInterpolation();
+            } else {
+                self.blankBytes(self.pos + 1);
+            }
+        }
+    }
+
+    fn scanLsxInterpolation(self: *Projector) void {
+        // `{` -> space, inner Lua expression verbatim, `}` -> `,`
+        self.blankBytes(self.pos + 1);
+        self.scanLua(true);
+        if (self.pos < self.src.len and self.src[self.pos] == '}') {
+            self.emitByte(',');
+        }
+    }
+
+    fn blankWhitespace(self: *Projector) void {
+        while (self.pos < self.src.len) {
+            const c = self.src[self.pos];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                self.blankBytes(self.pos + 1);
+            } else break;
+        }
+    }
+};
+
+fn matchLongBracket(src: []const u8, pos: usize) ?usize {
+    if (pos >= src.len or src[pos] != '[') return null;
+    var i = pos + 1;
+    while (i < src.len and src[i] == '=') i += 1;
+    if (i >= src.len or src[i] != '[') return null;
+    const eq_count = i - pos - 1;
+    var cur = i + 1;
+    while (cur < src.len) : (cur += 1) {
+        if (src[cur] == ']') {
+            var j = cur + 1;
+            var eqs: usize = 0;
+            while (j < src.len and src[j] == '=' and eqs < eq_count) : (j += 1) eqs += 1;
+            if (eqs == eq_count and j < src.len and src[j] == ']') return j + 1;
+        }
+    }
+    return src.len;
+}
+
+fn scanQuotedString(src: []const u8, pos: usize) usize {
+    const quote = src[pos];
+    var i = pos + 1;
+    while (i < src.len) {
+        if (src[i] == '\\') {
+            i = @min(i + 2, src.len);
+        } else if (src[i] == quote) {
+            return i + 1;
+        } else if (src[i] == '\n') {
+            return i;
+        } else {
+            i += 1;
+        }
+    }
+    return src.len;
+}
+
+fn isLsxStart(src: []const u8, pos: usize) bool {
+    if (pos + 1 >= src.len or src[pos] != '<') return false;
+    const next = src[pos + 1];
+    if (next == '>') return true;
+    if (pos + 9 <= src.len and std.ascii.eqlIgnoreCase(src[pos .. pos + 9], "<!doctype")) return true;
+    return std.ascii.isAlphabetic(next);
+}
+
+fn isLuaExprPrefixKeyword(word: []const u8) bool {
+    return std.mem.eql(u8, word, "return") or
+        std.mem.eql(u8, word, "and") or
+        std.mem.eql(u8, word, "or") or
+        std.mem.eql(u8, word, "not") or
+        std.mem.eql(u8, word, "then") or
+        std.mem.eql(u8, word, "else") or
+        std.mem.eql(u8, word, "do") or
+        std.mem.eql(u8, word, "in") or
+        std.mem.eql(u8, word, "elseif") or
+        std.mem.eql(u8, word, "while") or
+        std.mem.eql(u8, word, "until");
+}
+
+fn isVoidElement(name: []const u8) bool {
+    const voids = [_][]const u8{
+        "area", "base", "br", "col", "embed", "hr", "img",
+        "input", "link", "meta", "param", "source", "track", "wbr",
+    };
+    for (voids) |v| if (std.ascii.eqlIgnoreCase(name, v)) return true;
+    return false;
+}
+
+fn readLspMessage(arena: Allocator, in: *Io.Reader) ![]u8 {
+    var content_length: ?usize = null;
+    var line_buf: std.ArrayList(u8) = .empty;
+
+    while (true) {
+        line_buf.clearRetainingCapacity();
+        while (true) {
+            var b: [1]u8 = undefined;
+            try in.readSliceAll(&b);
+            if (b[0] == '\n') break;
+            if (b[0] != '\r') try line_buf.append(arena, b[0]);
+        }
+        if (line_buf.items.len == 0) break;
+        if (std.ascii.startsWithIgnoreCase(line_buf.items, "content-length:")) {
+            const val = std.mem.trim(u8, line_buf.items["content-length:".len..], " \t");
+            content_length = std.fmt.parseInt(usize, val, 10) catch return error.InvalidHeader;
+        }
+    }
+
+    const len = content_length orelse return error.MissingContentLength;
+    if (len > 16 * 1024 * 1024) return error.MessageTooLarge;
+    const body = try arena.alloc(u8, len);
+    try in.readSliceAll(body);
+    return body;
+}
+
+fn sendMessage(out: *Io.Writer, json_body: []const u8) !void {
+    try out.print("Content-Length: {d}\r\n\r\n", .{json_body.len});
+    try out.writeAll(json_body);
+    try out.flush();
+}
+
+fn sendClientResult(arena: Allocator, shared: *Shared, id: std.json.Value, result_json: []const u8) !void {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":");
+    try appendJsonValue(arena, &buf, id, .none);
+    try buf.appendSlice(arena, ",\"result\":");
+    try buf.appendSlice(arena, result_json);
+    try buf.append(arena, '}');
+    try shared.writeClient(buf.items);
+}
+
+fn sendClientDiagnostics(arena: Allocator, shared: *Shared, uri: []const u8, diag: ?Diagnostic) !void {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+    try appendJsonString(arena, &buf, uri);
+    try buf.appendSlice(arena, ",\"diagnostics\":[");
+    if (diag) |d| {
+        try buf.print(arena, "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"severity\":1,\"source\":\"twig\",\"message\":", .{
+            d.line, d.col, d.line, d.col + 1,
+        });
+        try appendJsonString(arena, &buf, d.message);
+        try buf.append(arena, '}');
+    }
+    try buf.appendSlice(arena, "]}}");
+    try shared.writeClient(buf.items);
+}
+
+pub fn checkLsx(gpa: Allocator, arena: Allocator, filename: []const u8, source: []const u8) ?Diagnostic {
+    var err_offset: usize = 0;
+    const generated = lsx.transpileLSXWithOffset(arena, source, filename, &err_offset) catch |err| {
+        const lc = offsetToLineCol(source, err_offset);
+        const msg = switch (err) {
+            error.BadSyntax => "LSX syntax error",
+            error.OutOfMemory => "out of memory while parsing LSX",
+            else => @errorName(err),
+        };
+        return .{ .line = lc.line, .col = lc.col, .message = msg };
+    };
+
+    var lua: zlua.State = .{ .gpa = gpa };
+    lua.new(0) catch return null;
+    defer lua.close();
+
+    lua.loadBuffer(generated, "@lsx") catch {
+        const raw = if (lua.getTop() > 0 and lua.typeOf(-1) == .string) lua.toLString(-1) else "Lua syntax error";
+        const msg = arena.dupe(u8, raw) catch "Lua syntax error";
+        const line = parseLuaErrorLine(msg) orelse 0;
+        return .{ .line = line, .col = 0, .message = msg };
+    };
+    return null;
+}
+
+fn parseLuaErrorLine(msg: []const u8) ?usize {
+    const colon1 = std.mem.indexOfScalar(u8, msg, ':') orelse return null;
+    const rest = msg[colon1 + 1 ..];
+    const colon2 = std.mem.indexOfScalar(u8, rest, ':') orelse return null;
+    const num = std.fmt.parseInt(usize, rest[0..colon2], 10) catch return null;
+    return if (num > 0) num - 1 else 0;
+}
+
+fn offsetToLineCol(source: []const u8, offset: usize) struct { line: usize, col: usize } {
+    const limit = @min(offset, source.len);
+    var line: usize = 0;
+    var col: usize = 0;
+    for (source[0..limit]) |ch| {
+        if (ch == '\n') {
+            line += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    return .{ .line = line, .col = col };
+}
+
+fn lineColToOffset(source: []const u8, target_line: usize, target_col: usize) usize {
+    var line: usize = 0;
+    var i: usize = 0;
+    while (i < source.len and line < target_line) : (i += 1) {
+        if (source[i] == '\n') line += 1;
+    }
+    var col: usize = 0;
+    while (i < source.len and source[i] != '\n' and col < target_col) : (i += 1) {
+        col += 1;
+    }
+    return i;
+}
+
+fn buildMarkupCompletions(arena: Allocator, out: *std.ArrayList(u8), source: []const u8, offset: usize) !void {
+    const prefix_slice = source[0..offset];
+    try out.append(arena, '[');
+    var first = true;
+    if (inOpenTagName(prefix_slice)) {
+        for (html_tags) |tag| {
+            try appendCompletionItem(arena, out, &first, .{
+                .label = tag,
+                .kind = 10,
+                .detail = "HTML element",
+                .doc = "",
+            });
+        }
+        try appendLocalComponents(arena, out, &first, source);
+    } else if (inOpenTagAttrs(prefix_slice)) {
+        for (attr_items) |item| try appendCompletionItem(arena, out, &first, item);
+    }
+    try out.append(arena, ']');
+}
+
+fn buildFallbackLuaCompletions(arena: Allocator, out: *std.ArrayList(u8), prefix_slice: []const u8) !void {
+    try out.append(arena, '[');
+    var first = true;
+    if (endsWithIdentifierChain(prefix_slice, "twig.datastar.")) {
+        for (datastar_items) |item| try appendCompletionItem(arena, out, &first, item);
+    } else if (endsWithIdentifierChain(prefix_slice, "twig.db.")) {
+        for (db_items) |item| try appendCompletionItem(arena, out, &first, item);
+    } else if (endsWithIdentifierChain(prefix_slice, "twig.log.")) {
+        for (log_items) |item| try appendCompletionItem(arena, out, &first, item);
+    } else if (endsWithIdentifierChain(prefix_slice, "twig.")) {
+        for (twig_root_items) |item| try appendCompletionItem(arena, out, &first, item);
+    }
+    try out.append(arena, ']');
+}
+
+fn appendLocalComponents(arena: Allocator, out: *std.ArrayList(u8), first: *bool, source: []const u8) !void {
+    const needle = "local function ";
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, source, pos, needle)) |idx| {
+        const start = idx + needle.len;
+        var end = start;
+        while (end < source.len and (std.ascii.isAlphanumeric(source[end]) or source[end] == '_')) end += 1;
+        if (end > start and source[start] >= 'A' and source[start] <= 'Z') {
+            try appendCompletionItem(arena, out, first, .{
+                .label = source[start..end],
+                .kind = 7,
+                .detail = "LSX component",
+                .doc = "Custom component defined in this template.",
+            });
+        }
+        pos = end;
+    }
+}
+
+fn endsWithIdentifierChain(prefix: []const u8, chain: []const u8) bool {
+    var i = prefix.len;
+    while (i > 0 and (std.ascii.isAlphanumeric(prefix[i - 1]) or prefix[i - 1] == '_')) i -= 1;
+    const head = prefix[0..i];
+    if (!std.mem.endsWith(u8, head, chain)) return false;
+    if (head.len == chain.len) return true;
+    const prev = head[head.len - chain.len - 1];
+    return !std.ascii.isAlphanumeric(prev) and prev != '_';
+}
+
+fn inOpenTagName(prefix: []const u8) bool {
+    var i = prefix.len;
+    while (i > 0 and (std.ascii.isAlphanumeric(prefix[i - 1]) or prefix[i - 1] == '_' or prefix[i - 1] == '-')) i -= 1;
+    return i > 0 and prefix[i - 1] == '<';
+}
+
+fn inOpenTagAttrs(prefix: []const u8) bool {
+    var i = prefix.len;
+    var brace_depth: usize = 0;
+    while (i > 0) {
+        i -= 1;
+        switch (prefix[i]) {
+            '}' => brace_depth += 1,
+            '{' => if (brace_depth > 0) {
+                brace_depth -= 1;
+            } else return false,
+            '>' => if (brace_depth == 0) return false,
+            '<' => if (brace_depth == 0) {
+                if (i + 1 >= prefix.len or prefix[i + 1] == '/' or prefix[i + 1] == '!') return false;
+                return std.mem.indexOfAny(u8, prefix[i + 1 ..], " \t\r\n") != null;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn buildAttrHover(arena: Allocator, source: []const u8, offset: usize) !?[]const u8 {
+    if (offset >= source.len) return null;
+    var start = offset;
+    while (start > 0 and isAttrHoverChar(source[start - 1])) start -= 1;
+    var end = offset;
+    while (end < source.len and isAttrHoverChar(source[end])) end += 1;
+    const word = source[start..end];
+    if (word.len == 0) return null;
+
+    for (attr_items) |it| {
+        if (std.mem.eql(u8, it.label, word) or (std.mem.endsWith(u8, it.label, ":") and std.mem.startsWith(u8, word, it.label))) {
+            return try formatHover(arena, it);
+        }
+    }
+    return null;
+}
+
+fn buildFallbackHover(arena: Allocator, source: []const u8, offset: usize) !?[]const u8 {
+    if (offset >= source.len) return null;
+    var start = offset;
+    while (start > 0 and isHoverChar(source[start - 1])) start -= 1;
+    var end = offset;
+    while (end < source.len and isHoverChar(source[end])) end += 1;
+    const word = source[start..end];
+    if (word.len == 0) return null;
+
+    const item: ?CompletionItem = findHoverItem(word);
+    const found = item orelse return null;
+    return try formatHover(arena, found);
+}
+
+fn formatHover(arena: Allocator, item: CompletionItem) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+    const md = try std.fmt.allocPrint(arena, "```lua\n{s}\n```\n\n{s}", .{ item.detail, item.doc });
+    try appendJsonString(arena, &buf, md);
+    try buf.appendSlice(arena, "}}");
+    return buf.items;
+}
+
+fn isAttrHoverChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-' or ch == ':';
+}
+
+fn isHoverChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.' or ch == '-' or ch == ':';
+}
+
+fn findHoverItem(word: []const u8) ?CompletionItem {
+    if (std.mem.startsWith(u8, word, "twig.datastar.")) {
+        const sub = word["twig.datastar.".len..];
+        for (datastar_items) |it| if (std.mem.eql(u8, it.label, sub)) return it;
+    } else if (std.mem.startsWith(u8, word, "twig.db.")) {
+        const sub = word["twig.db.".len..];
+        for (db_items) |it| if (std.mem.eql(u8, it.label, sub)) return it;
+    } else if (std.mem.startsWith(u8, word, "twig.log.")) {
+        const sub = word["twig.log.".len..];
+        for (log_items) |it| if (std.mem.eql(u8, it.label, sub)) return it;
+    } else if (std.mem.startsWith(u8, word, "twig.")) {
+        const sub = word["twig.".len..];
+        for (twig_root_items) |it| if (std.mem.eql(u8, it.label, sub)) return it;
+    }
+    return null;
+}
+
+fn appendCompletionItem(arena: Allocator, out: *std.ArrayList(u8), first: *bool, item: CompletionItem) !void {
+    if (!first.*) try out.append(arena, ',');
+    first.* = false;
+    try out.appendSlice(arena, "{\"label\":");
+    try appendJsonString(arena, out, item.label);
+    try out.print(arena, ",\"kind\":{d},\"detail\":", .{item.kind});
+    try appendJsonString(arena, out, item.detail);
+    if (item.doc.len > 0) {
+        try out.appendSlice(arena, ",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+        try appendJsonString(arena, out, item.doc);
+        try out.append(arena, '}');
+    }
+    try out.append(arena, '}');
+}
+
+fn appendJsonString(arena: Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(arena, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(arena, "\\\""),
+            '\\' => try out.appendSlice(arena, "\\\\"),
+            '\n' => try out.appendSlice(arena, "\\n"),
+            '\r' => try out.appendSlice(arena, "\\r"),
+            '\t' => try out.appendSlice(arena, "\\t"),
+            else => if (ch < 0x20) {
+                try out.print(arena, "\\u{x:0>4}", .{ch});
+            } else {
+                try out.append(arena, ch);
+            },
+        }
+    }
+    try out.append(arena, '"');
+}
+
+fn getSubObject(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .object => |o| o,
+        else => null,
+    };
+}
+
+fn getString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn getUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .integer => |n| if (n >= 0) @intCast(n) else null,
+        else => null,
+    };
+}
+
+fn getI64(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .integer => |n| n,
+        else => null,
+    };
+}
+
+test "projectLsxToLua produces valid 1-to-1 Lua preserving every line and column" {
+    const gpa = std.testing.allocator;
+    var arena_impl: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const sample =
+        \\local twig = require("twig")
+        \\local props = ...
+        \\local function Notice(attrs, children)
+        \\    local heading = attrs.title and <strong>{ attrs.title }</strong>
+        \\    return <aside class="notice">{ heading }<div>{ children }</div></aside>
+        \\end
+        \\return <><!DOCTYPE html>
+        \\<html lang="en">
+        \\<body>
+        \\    <Notice title="Warn"><p>{ twig.raw(twig.datastar.script()) }</p></Notice>
+        \\</body>
+        \\</html>
+        \\</>
+    ;
+
+    const projected = try projectLsxToLua(arena, sample);
+    try std.testing.expectEqual(sample.len, projected.len);
+
+    // Every newline and every Lua identifier stays at the exact same offset.
+    for (sample, projected) |a, b| {
+        try std.testing.expectEqual(a == '\n', b == '\n');
+    }
+    const notice_pos = std.mem.indexOf(u8, sample, "<Notice").? + 1;
+    try std.testing.expectEqualStrings("Notice", projected[notice_pos .. notice_pos + 6]);
+    const script_pos = std.mem.indexOf(u8, sample, "twig.datastar.script()").?;
+    try std.testing.expectEqualStrings("twig.datastar.script()", projected[script_pos .. script_pos + "twig.datastar.script()".len]);
+
+    // Projected Lua must compile cleanly in Lua 5.5.
+    var lua: zlua.State = .{ .gpa = gpa };
+    try lua.new(0);
+    defer lua.close();
+    lua.loadBuffer(projected, "@projected.lua") catch |err| {
+        std.debug.print("Lua compile error: {s}\nProjected:\n{s}\n", .{ lua.toLString(-1), projected });
+        return err;
+    };
+}
+
+test "projectLsxToLua compiles cleanly on all repository .lsx templates" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    const files = [_][]const u8{
+        "docs/templates/layout.lsx",
+        "docs/templates/page.lsx",
+        "docs/templates/search.lsx",
+        "examples/common-kiln/templates/studio.lsx",
+        "examples/field-journal/templates/journal.lsx",
+        "examples/flask_templates/templates/hello.lsx",
+        "examples/interline/templates/interline.lsx",
+        "examples/simple/templates/article.lsx",
+        "examples/simple/templates/index.lsx",
+        "examples/simple/templates/not_found.lsx",
+    };
+
+    var lua: zlua.State = .{ .gpa = gpa };
+    try lua.new(0);
+    defer lua.close();
+
+    for (files) |path| {
+        var arena_impl: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+
+        const src = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024));
+        const projected = try projectLsxToLua(arena, src);
+        try std.testing.expectEqual(src.len, projected.len);
+        lua.loadBuffer(projected, "@projected.lua") catch |err| {
+            std.debug.print("Failed projecting {s}: {s}\n", .{ path, lua.toLString(-1) });
+            return err;
+        };
+        lua.pop(1);
+    }
+}
+
+test "LSP checkLsx accepts valid LSX and diagnoses invalid LSX" {
+    var arena_impl: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const ok = checkLsx(std.testing.allocator, arena, "ok.lsx", "local x = 1\nreturn <p>{ x }</p>\n");
+    try std.testing.expect(ok == null);
+
+    const bad = checkLsx(std.testing.allocator, arena, "bad.lsx", "local x = 1\nreturn <p>bad</div>\n");
+    try std.testing.expect(bad != null);
+    try std.testing.expectEqual(@as(usize, 1), bad.?.line);
+
+    const bad_lua = checkLsx(std.testing.allocator, arena, "bad_lua.lsx", "local x =\nreturn <p>ok</p>\n");
+    try std.testing.expect(bad_lua != null);
+}
+
+test "LSP markup and fallback completions" {
+    var arena_impl: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var out: std.ArrayList(u8) = .empty;
+    try buildFallbackLuaCompletions(arena, &out, "local x = twig.datastar.");
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"script\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"stream\"") != null);
+
+    out.clearRetainingCapacity();
+    try buildMarkupCompletions(arena, &out, "local function Card() end\nreturn <Ca", 36);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"Card\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"div\"") != null);
+
+    out.clearRetainingCapacity();
+    try buildMarkupCompletions(arena, &out, "return <button data-", 20);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"data-on:click\"") != null);
+}

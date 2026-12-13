@@ -122,9 +122,41 @@ fn makeModule(
         .linkage = .static,
     });
 
+    const sqlite3_dep = b.dependency("sqlite3", .{});
+    const sqlite3_h = b.addTranslateC(.{
+        .root_source_file = sqlite3_dep.path("sqlite3.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const sqlite3_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    sqlite3_mod.addCSourceFile(.{
+        .file = sqlite3_dep.path("sqlite3.c"),
+        .flags = &.{
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_DQS=0",
+            "-DSQLITE_ENABLE_FTS5",
+            "-DSQLITE_ENABLE_JSON1",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+            "-DSQLITE_USE_URI=1",
+            "-Wno-implicit-fallthrough",
+        },
+    });
+    const sqlite3_lib = b.addLibrary(.{
+        .name = "sqlite3",
+        .root_module = sqlite3_mod,
+        .linkage = .static,
+    });
+
     exe_mod.linkLibrary(zalloc_dep.artifact("zalloc"));
     exe_mod.addImport("md4c", md4c_h.createModule());
     exe_mod.linkLibrary(md4c_lib);
+    exe_mod.addImport("sqlite3", sqlite3_h.createModule());
+    exe_mod.linkLibrary(sqlite3_lib);
 
     exe_mod.addImport("zalloc", zalloc_dep.module("zalloc"));
     return exe_mod;

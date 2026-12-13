@@ -8,6 +8,7 @@ pub const http = @import("lsx/http.zig");
 pub const Transpiler = transpile.Transpiler;
 pub const TranspileError = transpile.TranspileError;
 pub const transpileLSX = transpile.transpileLSX;
+pub const transpileLSXWithOffset = transpile.transpileLSXWithOffset;
 pub const safeName = transpile.safeName;
 
 pub const Node = render.Node;

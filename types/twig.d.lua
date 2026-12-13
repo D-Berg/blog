@@ -68,10 +68,71 @@ function logger.error(...) end
 ---@param ... any
 function logger.err(...) end
 
+---@class Twig.DbNull: lightuserdata
+
+---@alias Twig.DbDriver "sqlite"|"postgres"
+---@alias Twig.DbValue string|number|boolean|Twig.DbNull|Twig.JsonNull|nil
+---@alias Twig.DbRow table<string, string|number|boolean|nil>
+
+---@class Twig.DbExecResult
+---@field changes integer Number of rows modified by the statement.
+---@field last_insert_id? integer Last inserted row ID (SQLite).
+
+---@class Twig.Db
+local db_conn = {}
+
+---Run a query and return all rows as an array of column-keyed tables.
+---Accepts either variadic parameter values or a single array table of parameters.
+---@overload fun(self: Twig.Db, sql: string, params: Twig.DbValue[]): Twig.DbRow[]
+---@param sql string
+---@param ... Twig.DbValue
+---@return Twig.DbRow[] rows
+function db_conn:query(sql, ...) end
+
+---Run a query and return the first row, or nil if no rows matched.
+---Accepts either variadic parameter values or a single array table of parameters.
+---@overload fun(self: Twig.Db, sql: string, params: Twig.DbValue[]): Twig.DbRow?
+---@param sql string
+---@param ... Twig.DbValue
+---@return Twig.DbRow? row
+function db_conn:one(sql, ...) end
+
+---Execute a statement (DDL, INSERT, UPDATE, DELETE).
+---Accepts either variadic parameter values or a single array table of parameters.
+---@overload fun(self: Twig.Db, sql: string, params: Twig.DbValue[]): Twig.DbExecResult
+---@param sql string
+---@param ... Twig.DbValue
+---@return Twig.DbExecResult result
+function db_conn:exec(sql, ...) end
+
+---Run a callback inside a BEGIN/COMMIT transaction, rolling back on Lua errors.
+---@generic T
+---@param callback fun(db: Twig.Db): T
+---@return T
+function db_conn:transaction(callback) end
+
+---Return the active driver name ("sqlite" or "postgres").
+---@return Twig.DbDriver
+function db_conn:driver() end
+
+---Close the database connection. Also called automatically on garbage collection or <close>.
+function db_conn:close() end
+
+---@class Twig.DbModule
+---@field null Twig.DbNull Sentinel for passing explicit SQL NULL inside a parameter table.
+local db_module = {}
+
+---Open a SQLite3 database (path, "sqlite:path", or ":memory:") or connect to PostgreSQL ("postgres://...").
+---Relative SQLite paths are resolved from the site directory.
+---@param dsn string
+---@return Twig.Db
+function db_module.open(dsn) end
+
 ---@class Twig
 ---@field json_null Twig.JsonNull Sentinel for a JSON null in Datastar signals.
 ---@field datastar Twig.Datastar Bundled Datastar helpers.
 ---@field log Twig.Logger Site logger (callable as info, or via .debug, .info, .warn, .error, .err).
+---@field db Twig.DbModule Embedded SQLite3 and PostgreSQL database client.
 local twig = {}
 
 ---Register a route for an HTTP method.

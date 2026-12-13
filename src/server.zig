@@ -7,6 +7,7 @@ const log = std.log.scoped(.server);
 const zlua = @import("zlua");
 
 const http = @import("http.zig");
+const db = @import("db.zig");
 const router = @import("router.zig");
 const Router = router.Router;
 const lsx = @import("lsx.zig");
@@ -368,7 +369,14 @@ const LuaSite = struct {
         errdefer gpa.destroy(self);
         self.* = .{
             .lua = .{ .gpa = gpa },
-            .ctx = .{ .gpa = gpa, .io = io, .site_path = site.path, .router = &self.router, .debug = site.debug },
+            .ctx = .{
+                .gpa = gpa,
+                .io = io,
+                .site_path = site.path,
+                .router = &self.router,
+                .debug = site.debug,
+                .db_ctx = .{ .gpa = gpa, .io = io, .site_path = site.path },
+            },
         };
 
         const lua = &self.lua;
@@ -796,6 +804,7 @@ const LuaContext = struct {
     router: *Router,
     debug: bool = false,
     traceback: ?zlua.Idx = null,
+    db_ctx: db.Context,
 };
 
 fn pushTraceback(lua: *const zlua.State, reference: ?zlua.Idx) zlua.Idx {
@@ -880,6 +889,9 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.pushCFunction(twig_datastar_script);
     lua.setField(-2, "script");
     lua.pop(1);
+
+    db.pushModule(&lua, &ctx.db_ctx);
+    lua.setField(twig, "db");
 
     http.pushJsonNull(&lua);
     lua.setField(twig, "json_null");

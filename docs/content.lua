@@ -111,6 +111,11 @@ end)]],
                                 desc = "Serving the bundled Datastar client, reading signals, and streaming SSE element patches.",
                             },
                             {
+                                title = "Databases",
+                                href = "/databases",
+                                desc = "Embedded SQLite3 and PostgreSQL connections, parameterized queries, and transactions via `twig.db`.",
+                            },
+                            {
                                 title = "Editor setup and deployment",
                                 href = "/editor-and-deployment",
                                 desc = "Configuring LuaLS type definitions and running a site under systemd.",
@@ -936,6 +941,140 @@ end)]],
     },
 
     {
+        slug = "databases",
+        path = "/databases",
+        group = "Interactive",
+        title = "Databases",
+        summary = "Query statically-linked SQLite3 databases and PostgreSQL servers with a single Lua API.",
+        sections = {
+            {
+                id = "opening-connections",
+                title = "Opening a database",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Call `twig.db.open(dsn)` with either a SQLite path or a PostgreSQL URL. SQLite3 is statically compiled into the Twig binary (with FTS5, JSON1, foreign keys, 5-second busy timeout, and WAL mode for file-backed databases). PostgreSQL uses a built-in wire protocol v3 client supporting trust, cleartext, MD5, and SCRAM-SHA-256 authentication.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[local twig = require("twig")
+
+-- SQLite3 (relative paths resolve from the site directory)
+local db = twig.db.open("data/app.db")
+
+-- Explicit sqlite: scheme or in-memory database
+local mem = twig.db.open(":memory:")
+
+-- PostgreSQL
+local pg = twig.db.open("postgres://user:password@127.0.0.1:5432/mydb")]],
+                    },
+                    {
+                        kind = "note",
+                        title = "Connection lifecycle",
+                        text = "Every `Twig.Db` handle implements `__gc` and Lua's `__close` metamethod, so connections close automatically on `--watch` reloads, shutdown, leaving a `<close>` block, or explicit `db:close()`.",
+                    },
+                },
+            },
+            {
+                id = "where-to-open",
+                title = "Where it is safe (and unsafe) to open a database",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Because Twig runs `4 * cpu_count` isolated HTTP workers — each executing `main.lua` in its own Lua 5.5 state — where you call `twig.db.open()` affects connection count, shared state, and failure recovery.",
+                    },
+                    {
+                        kind = "table",
+                        headers = { "Location & driver", "Status", "Behavior and guidance" },
+                        rows = {
+                            { "Top-level `main.lua` with file-backed SQLite", "Safe (recommended)", "Each worker opens its own handle to the same database file with WAL mode and a 5-second busy timeout. Run idempotent schema setup (`CREATE TABLE IF NOT EXISTS ...`) once at top level." },
+                            { "Inside a route handler with `local db <close> = twig.db.open(...)`", "Safe", "Closes deterministically when the handler returns or errors. Recommended for PostgreSQL when you want to avoid keeping up to `4 * cpu_count` persistent connections open, or to recover cleanly across database restarts." },
+                            { "Top-level `main.lua` with PostgreSQL", "Use with care", "Opens up to `4 * cpu_count` persistent TCP connections (one per active worker). Ensure PostgreSQL `max_connections` (or a pooler such as PgBouncer) allows this, and note that a dropped top-level connection is not auto-reconnected." },
+                            { "Top-level `main.lua` with SQLite `:memory:`", "Unsafe for shared state", "Each worker gets its own separate in-memory database. Writes on one worker are invisible to other workers, and `--watch` reloads wipe all `:memory:` databases. Use `:memory:` only for isolated per-request scratch queries or tests." },
+                            { "Inside a route handler without `<close>` or `db:close()`", "Unsafe under load", "Leaves handles open until Lua garbage collection runs, which can exhaust file descriptors or PostgreSQL `max_connections` under concurrency." },
+                            { "Inside an `.lsx` template", "Avoid", "Keep database opens and queries in `main.lua` or Lua modules and pass prepared data in `props` to `twig.render()`, so templates stay pure and DB errors fail before rendering." },
+                            { "Holding a transaction across `patch(..., delay_ms)` in a Datastar stream", "Unsafe", "Sleeping inside `db:transaction()` holds a SQLite write lock (causing other workers to hit busy timeouts) or pins a PostgreSQL transaction open. Run short queries/transactions between patches instead." },
+                        },
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "Per-request connection with <close>",
+                        code = [[twig.get("/posts/:slug", function(request)
+    local db <close> = twig.db.open("postgres://user:pass@127.0.0.1:5432/blog")
+    local post = db:one("SELECT id, title, body FROM posts WHERE slug = $1", request.params.slug)
+    if not post then
+        return { status = 404, body = "Not found" }
+    end
+    return twig.render("templates/post.lsx", { post = post })
+end)]],
+                    },
+                },
+            },
+            {
+                id = "queries-and-writes",
+                title = "Queries, writes, and placeholders",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Use `db:exec`, `db:query`, and `db:one` with either `?` or `$1` placeholders — Twig rewrites placeholders automatically for the active driver while skipping string literals, identifiers, and comments. Pass parameters either as variadic arguments or as a single array table.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [=[db:exec([[
+    CREATE TABLE IF NOT EXISTS notes (
+        id INTEGER PRIMARY KEY,
+        slug TEXT UNIQUE NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT
+    )
+]])
+
+local res = db:exec(
+    "INSERT INTO notes (slug, title, body) VALUES (?, ?, ?)",
+    "welcome", "Welcome", nil
+)
+-- res.changes == 1, res.last_insert_id == 1 (SQLite)
+
+local rows = db:query("SELECT id, slug, title FROM notes ORDER BY id DESC")
+local note = db:one("SELECT * FROM notes WHERE slug = $1", { "welcome" })]=],
+                    },
+                    {
+                        kind = "list",
+                        items = {
+                            "`db:query(sql, ...)` returns a 1-indexed array of column-keyed row tables (`{}` when empty). SQL `NULL` columns are omitted (`nil`).",
+                            "`db:one(sql, ...)` returns the first matching row table, or `nil` when no row matches.",
+                            "`db:exec(sql, ...)` returns `{ changes = integer, last_insert_id = integer? }`.",
+                            "Use `twig.db.null` (or `twig.json_null`) to bind explicit SQL `NULL` inside a parameter table without creating Lua array holes.",
+                        },
+                    },
+                },
+            },
+            {
+                id = "transactions",
+                title = "Transactions",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Wrap multi-statement writes in `db:transaction(fn)`. Twig runs `BEGIN`, invokes `fn(db)`, runs `COMMIT` and returns the callback's return values on success, or runs `ROLLBACK` and re-raises the error on failure.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[local id = db:transaction(function(tx)
+    local res = tx:exec("INSERT INTO notes (slug, title) VALUES (?, ?)", "draft", "Draft")
+    tx:exec("INSERT INTO audit (action) VALUES (?)", "created:" .. res.last_insert_id)
+    return res.last_insert_id
+end)]],
+                    },
+                },
+            },
+        },
+    },
+
+    {
         slug = "editor-and-deployment",
         path = "/editor-and-deployment",
         group = "Interactive",
@@ -1117,6 +1256,24 @@ journalctl --user -u twig.service -f]],
                         details = {
                             "Multiple arguments are converted with `tostring` and joined with spaces.",
                             "`twig.log.debug(...)` only emits output when the server is started with `--debug`.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.db.open(dsn)",
+                        summary = "Open a SQLite3 database (`\"app.db\"`, `\"sqlite:app.db\"`, `\":memory:\"`) or connect to PostgreSQL (`\"postgres://...\"`, `\"postgresql://...\"`).",
+                        details = {
+                            "Returns a `Twig.Db` handle with `:query(sql, ...)`, `:one(sql, ...)`, `:exec(sql, ...)`, `:transaction(fn)`, `:driver()`, and `:close()`.",
+                            "Supports both `?` and `$1` placeholders across SQLite and PostgreSQL.",
+                            "Connections close automatically on garbage collection or Lua `<close>`.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.db.null",
+                        summary = "Lightuserdata sentinel for binding explicit SQL `NULL` inside parameter tables.",
+                        details = {
+                            "Both `twig.db.null` and `twig.json_null` bind as SQL `NULL`.",
                         },
                     },
                     {

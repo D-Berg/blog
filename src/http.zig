@@ -19,6 +19,10 @@ pub fn pushJsonNull(lua: *const zlua.State) void {
     lua.pushLightUserdata(&json_null);
 }
 
+pub fn jsonNullPtr() ?*anyopaque {
+    return @ptrCast(&json_null);
+}
+
 pub const Request = struct {
     method: std.http.Method,
     path: []const u8,

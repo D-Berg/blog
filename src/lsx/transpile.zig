@@ -26,8 +26,21 @@ pub fn safeName(allocator: std.mem.Allocator, filename: []const u8) ![]u8 {
 // LSX is Lua with HTML-like expressions. The transpiler preserves normal Lua
 // chunks verbatim and replaces tags with Lua tables consumed by the BHP runtime.
 pub fn transpileLSX(allocator: std.mem.Allocator, source: []const u8, filename: []const u8) ![]u8 {
+    var unused_offset: usize = 0;
+    return transpileLSXWithOffset(allocator, source, filename, &unused_offset);
+}
+
+pub fn transpileLSXWithOffset(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    filename: []const u8,
+    error_offset: *usize,
+) ![]u8 {
     var tr = Transpiler.init(allocator, source, filename);
-    errdefer tr.deinit();
+    errdefer {
+        error_offset.* = tr.cur;
+        tr.deinit();
+    }
     try tr.skipWhitespace();
     try tr.parseBlock();
     try tr.expect(eof);

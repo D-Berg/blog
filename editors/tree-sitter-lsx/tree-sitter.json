@@ -1,0 +1,18 @@
+{
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/tree-sitter.schema.json",
+  "grammars": [
+    {
+      "name": "lsx",
+      "camelcase": "Lsx",
+      "scope": "source.lsx",
+      "file-types": ["lsx"],
+      "highlights": "queries/highlights.scm",
+      "indents": "queries/indents.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "MIT",
+    "description": "Tree-sitter grammar for Twig LSX (Lua + HTML templates)"
+  }
+}

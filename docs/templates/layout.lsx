@@ -63,7 +63,7 @@ return <><!DOCTYPE html>
     <meta name="description" content={ props.description } />
     <title>{ props.title }</title>
     <link rel="stylesheet" href="/assets/docs.css" />
-    { twig.raw(twig.datastar()) }
+    { twig.raw(twig.datastar.script()) }
     <script src="/assets/docs.js" defer></script>
 </head>
 <body data-signals={ "{q: '" .. initial_q .. "'}" }>

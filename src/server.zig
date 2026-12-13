@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const net = Io.net;
-const log = std.log;
+const log = std.log.scoped(.server);
 
 const zlua = @import("zlua");
 
@@ -81,8 +81,12 @@ pub fn listen(
         lua.pop(1); // pop main.lua
 
         // load config
-        lua.doFile(io, try std.fs.path.join(arena, &.{ path, "config.lua" })) catch |err| {
-            log.debug("missing or malformed config.lua, {t}: {s}", .{ err, luaErrorMessage(&lua) });
+        const config_path = try std.fs.path.join(arena, &.{ path, "config.lua" });
+        lua.doFile(io, config_path) catch |err| {
+            const msg = luaErrorMessage(&lua);
+            if (err != error.File or std.mem.indexOf(u8, msg, "FileNotFound") == null) {
+                log.warn("Could not load {s}: {s}", .{ config_path, msg });
+            }
             break :load_main_and_config;
         };
 
@@ -92,6 +96,7 @@ pub fn listen(
             break :load_main_and_config;
         }
         switch (lua.getField(lua_config, "address")) {
+            .nil => {},
             .string => {
                 config.addr = try arena.dupe(u8, lua.toLString(-1));
             },
@@ -102,6 +107,7 @@ pub fn listen(
         lua.pop(1);
 
         switch (lua.getField(lua_config, "port")) {
+            .nil => {},
             .number => {
                 const num = lua.toInteger(-1);
                 if (num >= 0 and num <= std.math.maxInt(u16)) {
@@ -152,7 +158,6 @@ pub fn listen(
     const work_queue_buf = try gpa.alloc(Io.net.Stream, @max(n_workers, queue_size));
     defer gpa.free(work_queue_buf);
 
-    log.debug("allocated {B}", .{work_queue_buf.len * @sizeOf(net.Stream)});
     var work_queue: Io.Queue(Io.net.Stream) = .init(work_queue_buf);
 
     var tcp_server = try address.listen(io, .{
@@ -186,8 +191,6 @@ pub fn listen(
         prepared = null;
     }
 
-    log.debug("Launched {d} workers", .{n_workers});
-
     var accept_loop = try io.concurrent(acceptLoop, .{ io, &tcp_server, &event_queue });
     defer accept_loop.cancel(io) catch {};
 
@@ -202,7 +205,7 @@ pub fn listen(
             try work_queue.putOne(io, stream);
         },
         .should_close => {
-            log.info("got shutdown request, shutting down", .{});
+            log.info("shutting down", .{});
             return;
         },
         .worker_failed => |id| {
@@ -212,12 +215,10 @@ pub fn listen(
         },
     } else |err| switch (err) {
         inline else => |e| {
-            std.debug.print("queue_error = {t}", .{e});
+            log.err("event queue failed: {t}", .{e});
             return e;
         },
     }
-
-    log.info("all workers joined", .{});
 }
 
 fn acceptLoop(io: Io, io_server: *Io.net.Server, event_queue: *Io.Queue(Event)) !void {
@@ -263,15 +264,12 @@ fn Worker(
     site: *Site,
     prepared: ?*LuaSite,
 ) Io.Cancelable!void {
-    defer log.debug("worker({d}) shutdown", .{id});
     workerInner(io, gpa, work_queue, site, prepared) catch |err| {
         switch (err) {
             Io.Cancelable.Canceled => {},
             else => {
-                log.err("Worker failed with error {t}", .{err});
-                event_queue.putOneUncancelable(io, .{ .worker_failed = id }) catch {
-                    log.err("queue is closed", .{});
-                };
+                log.err("worker({d}) failed: {t}", .{ id, err });
+                event_queue.putOneUncancelable(io, .{ .worker_failed = id }) catch {};
             },
         }
         return Io.Cancelable.Canceled;
@@ -465,13 +463,7 @@ fn handleConnection(
                     try result;
                     return;
                 },
-                .head => |head| break :receive head catch |err| switch (err) {
-                    error.HttpConnectionClosing, error.ReadFailed => return,
-                    else => {
-                        log.debug("Failed to receive request head: {t}", .{err});
-                        return;
-                    },
-                },
+                .head => |head| break :receive head catch return,
             }
         };
 
@@ -733,11 +725,10 @@ fn pushTraceback(lua: *const zlua.State, reference: ?zlua.Idx) zlua.Idx {
 
 // TODO: better error handling instead of panicking
 fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
-    log.debug("TWIIG LOAD WAS CALLED", .{});
     const lua: zlua.State = .{ .inner = s.? };
 
     lua.loadBuffer(
-        \\local M = table.create(0, 10)
+        \\local M = table.create(0, 8)
         \\M.get = function(path, handler)
         \\  return M.route(path, "GET", handler)
         \\end
@@ -745,14 +736,16 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
         \\M.post = function(path, handler)
         \\  return M.route(path, "POST", handler)
         \\end
-        \\M.datastar_stream = function(callback)
-        \\  assert(type(callback) == "function", "expected a Datastar stream callback")
-        \\  return callback
-        \\end
         \\
-        \\M.datastar_signals = function(request)
-        \\  return request.signals
-        \\end
+        \\M.datastar = {
+        \\  stream = function(callback)
+        \\    assert(type(callback) == "function", "expected a Datastar stream callback")
+        \\    return callback
+        \\  end,
+        \\  signals = function(request)
+        \\    return request.signals
+        \\  end,
+        \\}
         \\
         \\return M
     , "@twig.lua") catch |err| @panic(@errorName(err));
@@ -777,8 +770,10 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.pushCClosure(twig_static, 1);
     lua.setField(twig, "static");
 
-    lua.pushCFunction(twig_datastar);
-    lua.setField(twig, "datastar");
+    _ = lua.getField(twig, "datastar");
+    lua.pushCFunction(twig_datastar_script);
+    lua.setField(-2, "script");
+    lua.pop(1);
 
     http.pushJsonNull(&lua);
     lua.setField(twig, "json_null");
@@ -791,7 +786,7 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     return 1;
 }
 
-fn twig_datastar(s: ?*zlua.LuaState) callconv(.c) c_int {
+fn twig_datastar_script(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
     _ = lua.pushLString(datastar_script_tag);
     return 1;
@@ -865,8 +860,6 @@ fn twig_static(s: ?*zlua.LuaState) callconv(.c) c_int {
 }
 
 fn twig_serve_static(s: ?*zlua.LuaState) callconv(.c) c_int {
-    log.debug("twig_serve_static called", .{});
-
     const lua: zlua.State = .{ .inner = s.? };
     const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch @panic("invalid twig context");
     const directory = lua.toLString(lua.upvalueIndex(2));
@@ -895,7 +888,7 @@ fn twig_serve_static(s: ?*zlua.LuaState) callconv(.c) c_int {
         switch (err) {
             error.FileNotFound, error.NotDir, error.IsDir => return pushStaticError(&lua, .not_found),
             error.Canceled => ctx.io.recancel(),
-            else => log.err("Failed to read static file: {t}", .{err}),
+            else => log.err("Failed to read static file '{s}': {t}", .{ file_path, err }),
         }
         return pushStaticError(&lua, .internal_server_error);
     };

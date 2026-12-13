@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const log = std.log.scoped(.server);
 const Watcher = @This();
 
 pub const Revision = std.atomic.Value(usize);
@@ -23,13 +24,16 @@ pub fn run(self: *Watcher, io: Io, revision: *Revision) Io.Cancelable!void {
         const changed = self.scan(io) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             if (last_error == null or last_error.? != err) {
-                std.log.warn("Could not scan {s} for changes: {t}", .{ self.path, err });
+                log.warn("Could not scan {s} for changes: {t}", .{ self.path, err });
             }
             last_error = err;
             continue;
         };
         last_error = null;
-        if (changed) _ = revision.fetchAdd(1, .release);
+        if (changed) {
+            log.info("files changed, reloading {s}", .{self.path});
+            _ = revision.fetchAdd(1, .release);
+        }
     }
 }
 

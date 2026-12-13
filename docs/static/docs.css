@@ -9,6 +9,15 @@
     --border-strong: #c8cdd4;
     --accent: #0b57d0;
     --accent-hover: #0842a0;
+    --tok-comment: #636c76;
+    --tok-punct: #57606a;
+    --tok-keyword: #cf222e;
+    --tok-string: #116329;
+    --tok-number: #953800;
+    --tok-function: #6639ba;
+    --tok-tag: #0550ae;
+    --tok-attr: #953800;
+    --tok-type: #953800;
     --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
     --topbar-height: 3.25rem;
@@ -25,6 +34,15 @@
         --border-strong: #3d444e;
         --accent: #6ea8fe;
         --accent-hover: #9ec5fe;
+        --tok-comment: #8b949e;
+        --tok-punct: #8b949e;
+        --tok-keyword: #ff7b72;
+        --tok-string: #7ee787;
+        --tok-number: #ffa657;
+        --tok-function: #d2a8ff;
+        --tok-tag: #79c0ff;
+        --tok-attr: #ffa657;
+        --tok-type: #ffa657;
     }
 }
 
@@ -364,6 +382,43 @@ th code {
     display: block;
     font-size: 0.8125rem;
     tab-size: 4;
+}
+
+.tok-comment {
+    color: var(--tok-comment);
+    font-style: italic;
+}
+
+.tok-punct {
+    color: var(--tok-punct);
+}
+
+.tok-keyword {
+    color: var(--tok-keyword);
+}
+
+.tok-string {
+    color: var(--tok-string);
+}
+
+.tok-number {
+    color: var(--tok-number);
+}
+
+.tok-function {
+    color: var(--tok-function);
+}
+
+.tok-tag {
+    color: var(--tok-tag);
+}
+
+.tok-attr {
+    color: var(--tok-attr);
+}
+
+.tok-type {
+    color: var(--tok-type);
 }
 
 .copy-button {

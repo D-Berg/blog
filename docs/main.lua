@@ -2,6 +2,19 @@ local twig = require("twig")
 
 local site_dir = debug.getinfo(1, "S").source:match("^@(.*/)") or ""
 local content = assert(loadfile(site_dir .. "content.lua"))()
+local highlight = assert(loadfile(site_dir .. "highlight.lua"))()
+
+for _, page in ipairs(content.pages) do
+    for _, section in ipairs(page.sections) do
+        for _, block in ipairs(section.blocks) do
+            if block.kind == "code" then
+                block.highlighted = highlight.highlight(block.code, block.lang)
+            elseif block.kind == "api" then
+                block.highlighted_signature = highlight.highlight(block.signature, "lua")
+            end
+        end
+    end
+end
 
 twig.static("/assets", "static")
 
@@ -45,8 +58,12 @@ twig.get("/search", function(request)
 end)
 
 twig.get("/search/results", function(request)
-    local signals = twig.datastar_signals(request)
-    local raw_query = signals and type(signals.q) == "string" and signals.q or request.query.q or ""
+    local signals = twig.datastar.signals(request)
+    local signal_q = signals and signals.q
+    local raw_query = request.query.q or ""
+    if type(signal_q) == "string" then
+        raw_query = signal_q
+    end
     local query = raw_query:match("^%s*(.-)%s*$")
     local results = content.search(query)
     local html = twig.render("templates/search.lsx", {
@@ -55,7 +72,7 @@ twig.get("/search/results", function(request)
         results = results,
     })
     if signals then
-        return twig.datastar_stream(function(patch)
+        return twig.datastar.stream(function(patch)
             patch(html)
         end)
     end

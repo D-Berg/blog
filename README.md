@@ -81,16 +81,16 @@ Twig embeds Datastar v1.0.5 in the server binary and serves it at `/_twig/datast
 ```lua
 local twig = require("twig")
 -- Inside the LSX <head>
-{ twig.raw(twig.datastar()) }
+{ twig.raw(twig.datastar.script()) }
 ```
 
 The JavaScript and its license are vendored in `src/vendor/datastar`. The vendored bundle omits the upstream source-map reference. [Datastar v1.0.5](https://github.com/starfederation/datastar/releases/tag/v1.0.5)
 
-Use `twig.datastar_signals(request)` to read the decoded signal table from requests with `Datastar-Request: true`. Twig reads the `datastar` query field for GET, HEAD, and DELETE, or an `application/json` body for other methods. JSON objects and arrays become Lua tables, and JSON null becomes `twig.json_null`. The helper returns `nil` for ordinary requests and an empty table for Datastar requests without signals. Twig returns `400` for malformed signals.
+Use `twig.datastar.signals(request)` to read the decoded signal table from requests with `Datastar-Request: true`. Twig reads the `datastar` query field for GET, HEAD, and DELETE, or an `application/json` body for other methods. JSON objects and arrays become Lua tables, and JSON null becomes `twig.json_null`. The helper returns `nil` for ordinary requests and an empty table for Datastar requests without signals. Twig returns `400` for malformed signals.
 
 In Interline, choose **Ridge**, open **Summit Falls**, and track the train. Click **Run simulation** to watch the platform change in the timetable, journey panel, and service feed. You can stop or replay the stream, then switch lines or refresh the board to inspect the current simulated departures. Datastar keeps the tracking signal in the browser while Twig renders each update.
 
-The simulation returns `twig.datastar_stream(function(patch) ... end)` from a route. Each `patch(html)` call flushes an SSE event. Pass a second argument for a delay in milliseconds before sending that patch. Twig closes the stream when the callback returns. While a stream is open it occupies one worker. By default, streams can use up to a quarter of the workers. Set `max_streams` in `config.lua` to change that limit. Twig keeps at least one worker available for ordinary requests and returns `503` with `Retry-After` when the stream limit is reached. [Datastar SSE reference](https://data-star.dev/reference/sse_events)
+The simulation returns `twig.datastar.stream(function(patch) ... end)` from a route. Each `patch(html)` call flushes an SSE event. Pass a second argument for a delay in milliseconds before sending that patch. Twig closes the stream when the callback returns. While a stream is open it occupies one worker. By default, streams can use up to a quarter of the workers. Set `max_streams` in `config.lua` to change that limit. Twig keeps at least one worker available for ordinary requests and returns `503` with `Retry-After` when the stream limit is reached. [Datastar SSE reference](https://data-star.dev/reference/sse_events)
 
 ## Watch files during development
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const log = std.log.scoped(.server);
 
 pub fn respond(
     req: *std.http.Server.Request,
@@ -8,7 +9,7 @@ pub fn respond(
     debug: bool,
     message: []const u8,
 ) !void {
-    std.log.err("{s} {s} failed: {s}", .{ @tagName(req.head.method), path, message });
+    log.err("{t} {s} failed: {s}", .{ req.head.method, path, message });
 
     var html: Io.Writer.Allocating = .init(gpa);
     defer html.deinit();

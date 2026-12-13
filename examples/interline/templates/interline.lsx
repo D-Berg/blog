@@ -128,7 +128,7 @@ return <><!DOCTYPE html>
     <meta name="description" content="An interactive sample departures board powered by Twig and Datastar." />
     <title>Interline | North Central departures</title>
     <link rel="stylesheet" href="/assets/interline.css" />
-    { twig.raw(twig.datastar()) }
+    { twig.raw(twig.datastar.script()) }
 </head>
 <body data-signals="{_tracked: '', _selected: '', _line: 'all', _phase: 0, _boardBusy: false, _detailBusy: false, _simulationBusy: false}">
     <header class="masthead">

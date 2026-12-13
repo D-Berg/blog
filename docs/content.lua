@@ -525,7 +525,7 @@ end)]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "A handler can return a `string`, a `number`, a response table, or a Datastar stream callback created with `twig.datastar_stream`.",
+                        text = "A handler can return a `string`, a `number`, a response table, or a Datastar stream callback created with `twig.datastar.stream`.",
                     },
                     {
                         kind = "code",
@@ -709,7 +709,7 @@ return <Notice title="Warning">
                 blocks = {
                     {
                         kind = "p",
-                        text = "LSX escapes `&`, `<`, `>`, `\"`, and `'` in all interpolated child text and dynamic attributes. To insert trusted HTML without escaping — such as the string returned by a nested `twig.render` call or `twig.datastar()` — wrap it with `twig.raw(html)`.",
+                        text = "LSX escapes `&`, `<`, `>`, `\"`, and `'` in all interpolated child text and dynamic attributes. To insert trusted HTML without escaping — such as the string returned by a nested `twig.render` call or `twig.datastar.script()` — wrap it with `twig.raw(html)`.",
                     },
                     {
                         kind = "code",
@@ -722,7 +722,7 @@ return <><!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8" />
-    { twig.raw(twig.datastar()) }
+    { twig.raw(twig.datastar.script()) }
 </head>
 <body>
     <main>{ twig.raw(body_html) }</main>
@@ -843,7 +843,7 @@ twig.static("/", "public")]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Twig embeds Datastar v1.0.5 directly in the server binary and serves it at `/_twig/datastar-1.0.5.js` with `Cache-Control: public, max-age=31536000, immutable`. Insert the script tag in your template `<head>` with `twig.datastar()`.",
+                        text = "Twig embeds Datastar v1.0.5 directly in the server binary and serves it at `/_twig/datastar-1.0.5.js` with `Cache-Control: public, max-age=31536000, immutable`. Insert the script tag in your template `<head>` with `twig.datastar.script()`.",
                     },
                     {
                         kind = "code",
@@ -854,7 +854,7 @@ return <><!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8" />
-    { twig.raw(twig.datastar()) }
+    { twig.raw(twig.datastar.script()) }
 </head>
 <body data-signals="{count: 0}">
     <button type="button" data-on:click="@post('/increment')">Increment</button>
@@ -871,7 +871,7 @@ return <><!DOCTYPE html>
                 blocks = {
                     {
                         kind = "p",
-                        text = "Call `twig.datastar_signals(request)` (or read `request.signals` directly) to inspect decoded signals sent by Datastar.",
+                        text = "Call `twig.datastar.signals(request)` (or read `request.signals` directly) to inspect decoded signals sent by Datastar.",
                     },
                     {
                         kind = "list",
@@ -887,12 +887,12 @@ return <><!DOCTYPE html>
                         kind = "code",
                         lang = "lua",
                         code = [[twig.post("/increment", function(request)
-    local signals = twig.datastar_signals(request)
+    local signals = twig.datastar.signals(request)
     local next_count = (signals and tonumber(signals.count) or 0) + 1
     local html = string.format('<p id="count">%d</p>', next_count)
 
     if signals then
-        return twig.datastar_stream(function(patch)
+        return twig.datastar.stream(function(patch)
             patch(html)
         end)
     end
@@ -907,13 +907,13 @@ end)]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Return `twig.datastar_stream(function(patch) ... end)` from a handler to open a `text/event-stream; charset=utf-8` response with `Cache-Control: no-cache, no-transform`.",
+                        text = "Return `twig.datastar.stream(function(patch) ... end)` from a handler to open a `text/event-stream; charset=utf-8` response with `Cache-Control: no-cache, no-transform`.",
                     },
                     {
                         kind = "code",
                         lang = "lua",
                         code = [[twig.get("/updates", function()
-    return twig.datastar_stream(function(patch)
+    return twig.datastar.stream(function(patch)
         patch('<p id="status">Step 1 of 3</p>')
         patch('<p id="status">Step 2 of 3</p>', 1000)
         patch('<p id="status">Done</p>', 1000)
@@ -1074,12 +1074,12 @@ journalctl --user -u twig.service -f]],
                         summary = "Wrap a trusted HTML string so LSX renders it without escaping.",
                         details = {
                             "`html`: must be a `string`; raises a Lua error otherwise.",
-                            "Required for inserting nested `twig.render` output, `twig.datastar()`, or dynamic content inside `<script>` and `<style>`.",
+                            "Required for inserting nested `twig.render` output, `twig.datastar.script()`, or dynamic content inside `<script>` and `<style>`.",
                         },
                     },
                     {
                         kind = "api",
-                        signature = "twig.datastar()",
+                        signature = "twig.datastar.script()",
                         summary = "Return the `<script type=\"module\">` tag for Twig's bundled Datastar v1.0.5 client.",
                         details = {
                             "Returns `'<script type=\"module\" src=\"/_twig/datastar-1.0.5.js\"></script>'`.",
@@ -1087,7 +1087,7 @@ journalctl --user -u twig.service -f]],
                     },
                     {
                         kind = "api",
-                        signature = "twig.datastar_signals(request)",
+                        signature = "twig.datastar.signals(request)",
                         summary = "Return the decoded Datastar signals table for `request`, or `nil` for ordinary requests.",
                         details = {
                             "Equivalent to reading `request.signals`.",
@@ -1096,7 +1096,7 @@ journalctl --user -u twig.service -f]],
                     },
                     {
                         kind = "api",
-                        signature = "twig.datastar_stream(callback)",
+                        signature = "twig.datastar.stream(callback)",
                         summary = "Mark a callback `fun(patch)` as an SSE response stream.",
                         details = {
                             "`patch(html, delay_ms?)`: sends a `datastar-patch-elements` event after an optional nonnegative delay in milliseconds.",

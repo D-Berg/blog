@@ -113,7 +113,7 @@ return <><!DOCTYPE html>
     <meta name="description" content="A sample calendar for a community ceramics studio." />
     <title>{ title }</title>
     <link rel="stylesheet" href="/assets/studio.css" />
-    { twig.raw(twig.datastar()) }
+    { twig.raw(twig.datastar.script()) }
 </head>
 <body>
     <header class="masthead wrap">

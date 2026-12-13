@@ -27,8 +27,26 @@
 ---@alias Twig.Stream fun(patch: Twig.Patch)
 ---@alias Twig.Handler fun(request: Twig.Request): string|number|Twig.Response|Twig.Stream
 
+---@class Twig.Datastar
+local datastar = {}
+
+---Return the script tag for Twig's bundled Datastar client.
+---@return string html
+function datastar.script() end
+
+---Read decoded signals from a Datastar request. Ordinary requests return nil.
+---@param request Twig.Request
+---@return Twig.Signals? signals
+function datastar.signals(request) end
+
+---Create a response stream. Each patch sends an HTML fragment, after an optional delay in milliseconds.
+---@param callback Twig.Stream
+---@return Twig.Stream
+function datastar.stream(callback) end
+
 ---@class Twig
 ---@field json_null Twig.JsonNull Sentinel for a JSON null in Datastar signals.
+---@field datastar Twig.Datastar Bundled Datastar helpers.
 local twig = {}
 
 ---Register a route for an HTTP method.
@@ -62,19 +80,5 @@ function twig.render(path, props) end
 ---@param html string
 ---@return Twig.RawHtml
 function twig.raw(html) end
-
----Return the script tag for Twig's bundled Datastar client.
----@return string html
-function twig.datastar() end
-
----Read decoded signals from a Datastar request. Ordinary requests return nil.
----@param request Twig.Request
----@return Twig.Signals? signals
-function twig.datastar_signals(request) end
-
----Create a response stream. Each patch sends an HTML fragment, after an optional delay in milliseconds.
----@param callback Twig.Stream
----@return Twig.Stream
-function twig.datastar_stream(callback) end
 
 return twig

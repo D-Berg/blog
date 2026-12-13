@@ -1,3 +1,4 @@
+local twig = require("twig")
 local props = ...
 local page = props.page
 
@@ -30,9 +31,10 @@ local function renderBlock(block)
         return <p>{ renderInline(block.text) }</p>
     elseif block.kind == "code" then
         local header = block.label and <div class="code-label">{ block.label }</div>
+        local code_body = block.highlighted and twig.raw(block.highlighted) or block.code
         return <div class="code-block">
             { header }
-            <pre><code class={ block.lang and ("lang-" .. block.lang) or false }>{ block.code }</code></pre>
+            <pre><code class={ block.lang and ("lang-" .. block.lang) or false }>{ code_body }</code></pre>
         </div>
     elseif block.kind == "list" then
         local items = {}
@@ -74,8 +76,9 @@ local function renderBlock(block)
             end
             details = <ul>{ items }</ul>
         end
+        local sig_body = block.highlighted_signature and twig.raw(block.highlighted_signature) or block.signature
         return <div class="api-entry">
-            <h3 class="api-sig"><code>{ block.signature }</code></h3>
+            <h3 class="api-sig"><code>{ sig_body }</code></h3>
             <p>{ renderInline(block.summary) }</p>
             { details }
         </div>

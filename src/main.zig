@@ -26,6 +26,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args_it.next();
     var path: ?[]const u8 = null;
     var options: server.ListenOptions = .{};
+    var run_tests = false;
     var parse_options = true;
     while (args_it.next()) |arg| {
         if (parse_options and std.mem.eql(u8, arg, "--")) {
@@ -34,6 +35,8 @@ pub fn main(init: std.process.Init) !void {
             options.watch = true;
         } else if (parse_options and std.mem.eql(u8, arg, "--debug")) {
             options.debug = true;
+        } else if (parse_options and std.mem.eql(u8, arg, "--test")) {
+            run_tests = true;
         } else if (parse_options and std.mem.eql(u8, arg, "--lsp")) {
             zalloc.allocator = gpa;
             zalloc.io = io;
@@ -54,10 +57,10 @@ pub fn main(init: std.process.Init) !void {
             try stdout.flush();
             return;
         } else if (parse_options and (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h"))) {
-            std.debug.print("Usage: twig [--watch] [--debug] [--types] [--lsp] [--version] [site-directory]\n", .{});
+            std.debug.print("{s}\n", .{usage});
             return;
         } else if (path != null or (parse_options and std.mem.startsWith(u8, arg, "-"))) {
-            log.err("Unexpected argument '{s}'. Usage: twig [--watch] [--debug] [--types] [--lsp] [--version] [site-directory]", .{arg});
+            log.err("Unexpected argument '{s}'. {s}", .{ arg, usage });
             return error.InvalidArgument;
         } else {
             path = arg;
@@ -68,9 +71,12 @@ pub fn main(init: std.process.Init) !void {
     zalloc.allocator = gpa;
     zalloc.io = io;
 
+    if (run_tests) return server.runTests(io, gpa, arena, path orelse ".");
     log.info("version: {s}", .{build_options.version});
     try server.listen(io, gpa, arena, path orelse ".", options);
 }
+
+const usage = "Usage: twig [--watch] [--debug] [--test] [--types] [--lsp] [--version] [site-directory]";
 
 test "all" {
     std.testing.refAllDecls(@This());

@@ -314,8 +314,8 @@ return <><!DOCTYPE html>
                     {
                         kind = "code",
                         lang = "sh",
-                        code = [[twig [--watch] [--debug] [--types] [--version] [site-directory]
-zig build run -- [--watch] [--debug] [--types] [--version] [site-directory]],
+                        code = [[twig [--watch] [--debug] [--test] [--types] [--version] [site-directory]
+zig build run -- [--watch] [--debug] [--test] [--types] [--version] [site-directory]],
                     },
                     {
                         kind = "table",
@@ -323,6 +323,7 @@ zig build run -- [--watch] [--debug] [--types] [--version] [site-directory]],
                         rows = {
                             { "`--watch`", "Scans the site directory every 250 ms and reloads workers on file changes." },
                             { "`--debug`", "Enables `--watch`, logs HTTP requests, enables `twig.log.debug`, and shows a read-only Lua stack traceback in the browser on HTTP 500 errors." },
+                            { "`--test`", "Runs the site's `test.lua` with an in-memory HTTP client and exits." },
                             { "`--types`", "Prints the embedded `twig.d.lua` LuaLS type definitions to stdout and exits." },
                             { "`-v`, `--version`", "Prints the version string and exits." },
                             { "`-h`, `--help`", "Prints usage text and exits." },
@@ -379,7 +380,7 @@ zig build run -- [--watch] [--debug] [--types] [--version] [site-directory]],
                     },
                     {
                         kind = "p",
-                        text = "With `--debug`, unhandled Lua errors in handlers or LSX templates return HTTP 500 with `Cache-Control: no-store` and a formatted traceback in the response body. Without `--debug`, browsers receive a generic 500 page and the error is written only to the server log. Errors that occur after a streaming response has begun are always logged instead of replacing the response.",
+                        text = "With `--debug`, unhandled Lua errors in handlers or LSX templates return HTTP 500 with `Cache-Control: no-store` and a formatted traceback in the response body. In normal mode, Twig logs the error and serves the site's custom 500 response or its generic 500 page. Errors after a streaming response begins go to the server log.",
                     },
                 },
             },
@@ -434,7 +435,7 @@ twig.get("/", function(request)
 end)
 
 twig.post("/submit", function(request)
-    return { status = 303, headers = { Location = "/" } }
+    return twig.redirect("/", 303)
 end)
 
 twig.route("/items/:id", "DELETE", function(request)
@@ -444,6 +445,30 @@ end)]],
                     {
                         kind = "p",
                         text = "Supported HTTP method names are `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`, `PATCH`, and `QUERY`. Registering the same path shape and method a second time replaces the earlier handler.",
+                    },
+                },
+            },
+            {
+                id = "named-routes",
+                title = "Named routes and URL generation",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Pass a unique, non-empty name as the last argument to `twig.get`, `twig.post`, or `twig.route`. Use that name with `twig.url_for` in a route handler or LSX template. Replacing a route also replaces its name.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[twig.get("/articles/:slug", show_article, "article")
+
+local url = twig.url_for("article", { slug = "first post" }, { preview = true })
+-- /articles/first%20post?preview=true
+
+return twig.redirect(url, 303)]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Pass unencoded strings or numbers for path parameters. Twig encodes slashes in single-segment parameters and preserves slashes between non-empty wildcard segments. Query fields accept strings, numbers, and booleans. Use `nil` for the parameter table if you only need query fields. An unknown route name or a missing, invalid, or extra path parameter raises a Lua error.",
                     },
                 },
             },
@@ -607,6 +632,59 @@ end)]],
                         kind = "note",
                         title = "Managed and disallowed headers",
                         text = "Twig rejects control characters in header values, multiple `Content-Type` headers, and transport headers managed by the server (`connection`, `content-length`, `transfer-encoding`, `trailer`, `upgrade`, `keep-alive`). Returning an invalid response table results in HTTP 500.",
+                    },
+                },
+            },
+            {
+                id = "redirects-and-errors",
+                title = "Redirects and custom error pages",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Return `twig.redirect(location, status?)` to send a `Location` header. The default is `302`. Use `303` after a successful form POST to send the browser to a GET page. The helper also accepts `301`, `307`, and `308`.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [[twig.error_handler(404, function(request)
+    return twig.render("templates/404.lsx", { path = request.path })
+end)
+
+twig.error_handler(500, function()
+    return twig.render("templates/500.lsx")
+end)]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Twig invokes the 404 handler for unmatched routes and missing static files. It invokes the 500 handler for errors such as a failed route callback or an invalid handler response. The callback receives the request and can return a body or a response table using the registered status. Twig falls back to its built-in error response if the callback fails. With `--debug`, Twig shows the traceback for handler failures. Explicit responses from routes are sent directly.",
+                    },
+                },
+            },
+            {
+                id = "testing",
+                title = "Testing a site without listening",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Save a `test.lua` alongside `main.lua` and run `twig --test path/to/site`. The test script gets a client as its first argument. Requests go through Twig's normal HTTP handling in a single app worker and a failing Lua assertion makes the command exit with an error.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "test.lua",
+                        code = [[---@type Twig.TestClient
+local client = ...
+
+local sent = client:post("/contact", { form = { email = "ada@example.com" } })
+assert(sent.status == 303)
+assert(sent.headers.location == "/contact?submitted=1")
+
+local page = client:get(sent.headers.location)
+assert(page.status == 200)]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Use `client:get(path, options?)`, `client:post(path, options?)`, or `client:request(method, path, options?)`. Options include `headers`, a raw `body` or URL-encoded `form` fields, and `follow_redirects`. Redirect following accepts paths beginning with a single slash. The response has a numeric `status`, a string `body`, and lowercase `headers` with arrays for repeated values. Set up separate test data if the site writes to a database or files.",
                     },
                 },
             },
@@ -1338,27 +1416,46 @@ journalctl --user -u twig.service -f]],
                     },
                     {
                         kind = "api",
-                        signature = "twig.route(path, method, handler)",
+                        signature = "twig.route(path, method, handler, name?)",
                         summary = "Register a handler for a path pattern and HTTP method.",
                         details = {
                             "`path`: string starting with `/`; supports `:param` and trailing `*wildcard` segments.",
                             "`method`: `\"GET\"`, `\"HEAD\"`, `\"POST\"`, `\"PUT\"`, `\"DELETE\"`, `\"CONNECT\"`, `\"OPTIONS\"`, `\"TRACE\"`, `\"PATCH\"`, or `\"QUERY\"`.",
                             "`handler`: `fun(request: Twig.Request): string|number|Twig.Response|Twig.Stream`.",
+                            "`name`: optional unique string for `twig.url_for`.",
                         },
                     },
                     {
                         kind = "api",
-                        signature = "twig.get(path, handler)",
-                        summary = "Shorthand for `twig.route(path, \"GET\", handler)`.",
+                        signature = "twig.get(path, handler, name?)",
+                        summary = "Shorthand for `twig.route(path, \"GET\", handler, name)`.",
                         details = {
                             "Also handles `HEAD` requests unless an explicit `HEAD` route is registered for the same path.",
                         },
                     },
                     {
                         kind = "api",
-                        signature = "twig.post(path, handler)",
-                        summary = "Shorthand for `twig.route(path, \"POST\", handler)`.",
+                        signature = "twig.post(path, handler, name?)",
+                        summary = "Shorthand for `twig.route(path, \"POST\", handler, name)`.",
                         details = {},
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.url_for(name, params?, query?)",
+                        summary = "Build a site-relative URL from a named route.",
+                        details = { "Pass unencoded strings or numbers for path parameters and strings, numbers, or booleans for query fields." },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.redirect(location, status?)",
+                        summary = "Return a response table with a `Location` header.",
+                        details = { "Defaults to `302`. Also accepts `301`, `303`, `307`, and `308`." },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.error_handler(status, handler)",
+                        summary = "Register a custom handler for server-generated `404` or `500` responses.",
+                        details = { "The handler receives a `Twig.Request` and returns a body or a response table with the registered status." },
                     },
                     {
                         kind = "api",

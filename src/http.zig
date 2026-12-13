@@ -221,8 +221,8 @@ pub const Response = struct {
     body: []const u8 = "",
     headers: []const Header,
 
-    pub fn fromLua(lua: *const zlua.State, arena: Allocator, path: []const u8) !Response {
-        var status: std.http.Status = .ok;
+    pub fn fromLua(lua: *const zlua.State, arena: Allocator, path: []const u8, default_status: std.http.Status) !Response {
+        var status = default_status;
         var body: []const u8 = "";
         var headers: std.ArrayList(Header) = .empty;
         var has_content_type = false;

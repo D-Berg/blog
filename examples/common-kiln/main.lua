@@ -74,12 +74,13 @@ end
 
 for _, class in ipairs(classes) do
     local path = "/class/" .. class.slug
+    local route_name = "class." .. class.slug
     twig.get(path, function(request)
         return twig.render("templates/studio.lsx", {
             class = class,
             booked = request.query.booked == "1",
         })
-    end)
+    end, route_name)
 
     twig.post(path .. "/book", function(request)
         local name = (request.form.name or ""):match("^%s*(.-)%s*$")
@@ -102,6 +103,6 @@ for _, class in ipairs(classes) do
             }
         end
 
-        return { status = 303, headers = { Location = path .. "?booked=1#booking" } }
+        return twig.redirect(twig.url_for(route_name, nil, { booked = 1 }) .. "#booking", 303)
     end)
 end

@@ -6,6 +6,7 @@ const ServerRequest = std.http.Server.Request;
 const Status = std.http.Status;
 const unix = @import("connections.zig").unix;
 
+// Leave error responses to the caller so the site can supply a custom page.
 pub fn respond(
     io: Io,
     arena: std.mem.Allocator,
@@ -18,16 +19,16 @@ pub fn respond(
     const root = try std.fs.path.join(arena, &.{ site, directory });
     const file = open(io, arena, root, relative) catch |err| switch (@as(anyerror, err)) {
         error.Canceled, error.OutOfMemory => return err,
-        error.FileNotFound, error.NotDir, error.IsDir, error.SymLinkLoop, error.AccessDenied, error.InvalidPath => return respondError(req, .not_found),
+        error.FileNotFound, error.NotDir, error.IsDir, error.SymLinkLoop, error.AccessDenied, error.InvalidPath => return .not_found,
         else => {
             std.log.scoped(.server).warn("Could not open static file {s}: {t}", .{ relative, err });
-            return respondError(req, .internal_server_error);
+            return .internal_server_error;
         },
     };
     defer file.close(io);
 
     const stat = try file.stat(io);
-    if (stat.kind != .file) return respondError(req, .not_found);
+    if (stat.kind != .file) return .not_found;
 
     var etag_buf: [160]u8 = undefined;
     const etag = try std.fmt.bufPrint(&etag_buf, "W/\"{x}-{x}-{x}-{x}\"", .{
@@ -48,7 +49,7 @@ pub fn respond(
     var file_reader = file.reader(io, &read_buf);
     var content_type = lsx.detectContentType(request.path, "");
     if (std.mem.eql(u8, content_type, "application/octet-stream") and stat.size != 0) {
-        const opening = file_reader.interface.peek(@intCast(@min(stat.size, 14))) catch return respondError(req, .internal_server_error);
+        const opening = file_reader.interface.peek(@intCast(@min(stat.size, 14))) catch return .internal_server_error;
         content_type = lsx.detectContentType(request.path, opening);
     }
     var body_buf: [4096]u8 = undefined;
@@ -111,14 +112,6 @@ fn open(io: Io, arena: std.mem.Allocator, root: []const u8, relative: []const u8
             }
         }
     }
-}
-
-fn respondError(req: *ServerRequest, status: Status) !Status {
-    try req.respond(status.phrase().?, .{
-        .status = status,
-        .extra_headers = &.{.{ .name = "Content-Type", .value = "text/plain; charset=utf-8" }},
-    });
-    return status;
 }
 
 fn matchesEtag(value: []const u8, etag: []const u8) bool {

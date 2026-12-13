@@ -26,6 +26,39 @@
 ---@alias Twig.Patch fun(html: string, delay_ms?: integer)
 ---@alias Twig.Stream fun(patch: Twig.Patch)
 ---@alias Twig.Handler fun(request: Twig.Request): string|number|Twig.Response|Twig.Stream
+---@alias Twig.ErrorHandler fun(request: Twig.Request): string|number|Twig.Response
+---@alias Twig.UrlFields table<string, string|number|boolean>
+
+---@class Twig.TestOptions
+---@field headers? table<string, string> Request headers.
+---@field body? string Raw request body.
+---@field form? Twig.UrlFields URL-encoded fields, used in place of body.
+---@field follow_redirects? boolean Follow redirects within the test site.
+
+---@class Twig.TestResponse
+---@field status integer HTTP status code.
+---@field body string Response body.
+---@field headers table<string, string|string[]|nil> Headers keyed by lowercase name.
+
+---Passed to the site's test.lua as its first argument under twig --test.
+---@class Twig.TestClient
+local test_client = {}
+
+---@param method Twig.Method
+---@param target string
+---@param options? Twig.TestOptions
+---@return Twig.TestResponse
+function test_client:request(method, target, options) end
+
+---@param target string
+---@param options? Twig.TestOptions
+---@return Twig.TestResponse
+function test_client:get(target, options) end
+
+---@param target string
+---@param options? Twig.TestOptions
+---@return Twig.TestResponse
+function test_client:post(target, options) end
 
 ---@class Twig.JsonModule
 ---@overload fun(value: Twig.JsonValue|nil, status?: integer): Twig.Response
@@ -161,17 +194,38 @@ local twig = {}
 ---@param path string
 ---@param method Twig.Method
 ---@param handler Twig.Handler
-function twig.route(path, method, handler) end
+---@param name? string Unique route name for twig.url_for.
+function twig.route(path, method, handler, name) end
 
 ---Register a GET route.
 ---@param path string
 ---@param handler Twig.Handler
-function twig.get(path, handler) end
+---@param name? string Unique route name for twig.url_for.
+function twig.get(path, handler, name) end
 
 ---Register a POST route.
 ---@param path string
 ---@param handler Twig.Handler
-function twig.post(path, handler) end
+---@param name? string Unique route name for twig.url_for.
+function twig.post(path, handler, name) end
+
+---Build a site-relative URL for a named route using unencoded values.
+---@param name string
+---@param params? table<string, string|number>
+---@param query? Twig.UrlFields
+---@return string
+function twig.url_for(name, params, query) end
+
+---Build a redirect response with a Location header. Defaults to status 302.
+---@param location string
+---@param status? 301|302|303|307|308
+---@return Twig.Response
+function twig.redirect(location, status) end
+
+---Register a handler for a server-generated 404 or 500 response.
+---@param status 404|500
+---@param handler Twig.ErrorHandler
+function twig.error_handler(status, handler) end
 
 ---Serve a site-relative directory at a URL prefix.
 ---@param prefix string

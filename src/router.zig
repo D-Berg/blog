@@ -29,6 +29,7 @@ pub const Router = struct {
     pub const empty = Self{};
 
     nodes: std.ArrayListUnmanaged(Node) = .empty,
+    named: std.StringHashMapUnmanaged([]const u8) = .empty,
 
     pub const RouteHandler = union(enum) {
         lua: zlua.Idx,
@@ -41,6 +42,7 @@ pub const Router = struct {
 
     const Route = struct {
         pattern: []const u8,
+        name: ?[]const u8,
         handler: RouteHandler,
     };
 
@@ -51,11 +53,13 @@ pub const Router = struct {
     };
 
     pub fn deinit(self: *Self, gpa: Allocator) void {
+        self.named.deinit(gpa);
         for (self.nodes.items) |*node| {
             node.children.deinit(gpa);
             for (node.routes.values) |slot| {
                 if (slot) |route| {
                     gpa.free(route.pattern);
+                    if (route.name) |name| gpa.free(name);
                     route.handler.deinit(gpa);
                 }
             }
@@ -65,7 +69,15 @@ pub const Router = struct {
     }
 
     pub fn addRoute(self: *Self, gpa: Allocator, path: []const u8, handler: RouteHandler, method: Method) !?RouteHandler {
+        return self.addNamedRoute(gpa, path, handler, method, null);
+    }
+
+    pub fn addNamedRoute(self: *Self, gpa: Allocator, path: []const u8, handler: RouteHandler, method: Method, name: ?[]const u8) !?RouteHandler {
         if (path.len == 0 or path[0] != '/') return error.InvalidRoutePath;
+        if (name) |key| {
+            if (key.len == 0) return error.InvalidRouteName;
+            if (std.mem.indexOfAny(u8, path, "?#\\") != null) return error.InvalidRoutePath;
+        }
 
         // Validate the pattern before creating any nodes.
         var parts = std.mem.tokenizeScalar(u8, path, '/');
@@ -76,7 +88,10 @@ pub const Router = struct {
             switch (part[0]) {
                 ':' => if (part.len == 1) return error.InvalidRoutePath,
                 '*' => if (part.len == 1 or parts.next() != null) return error.InvalidRoutePath,
-                else => {},
+                else => if (name != null) {
+                    if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidRoutePath;
+                    for (part) |byte| if (byte <= ' ' or byte >= 0x7f) return error.InvalidRoutePath;
+                },
             }
         }
 
@@ -108,12 +123,27 @@ pub const Router = struct {
 
         const slot = self.nodes.items[node].routes.getPtr(method);
         const previous = slot.*;
-        slot.* = .{ .pattern = try gpa.dupe(u8, path), .handler = handler };
+        const pattern = try gpa.dupe(u8, path);
+        errdefer gpa.free(pattern);
+        const owned_name = if (name) |key| blk: {
+            const previous_name = if (previous) |old| old.name else null;
+            if (self.named.contains(key) and
+                (previous_name == null or !std.mem.eql(u8, previous_name.?, key)))
+                return error.DuplicateRouteName;
+            try self.named.ensureUnusedCapacity(gpa, 1);
+            break :blk try gpa.dupe(u8, key);
+        } else null;
+
+        slot.* = .{ .pattern = pattern, .name = owned_name, .handler = handler };
         if (previous) |route| {
+            if (route.name) |key| {
+                _ = self.named.remove(key);
+                gpa.free(key);
+            }
             gpa.free(route.pattern);
-            return route.handler;
         }
-        return null;
+        if (owned_name) |key| self.named.putAssumeCapacity(key, pattern);
+        return if (previous) |route| route.handler else null;
     }
 
     fn findChild(self: *const Self, node: NodeId, kind: Node.Kind, segment: []const u8) ?NodeId {
@@ -181,6 +211,22 @@ fn wildcardValue(allocator: Allocator, path: []const u8) ![]const u8 {
         try result.appendSlice(allocator, segment);
     }
     return result.toOwnedSlice(allocator);
+}
+
+test "route names follow route replacement and reject duplicates" {
+    const gpa = std.testing.allocator;
+    var routes: Router = .empty;
+    defer routes.deinit(gpa);
+    _ = try routes.addNamedRoute(gpa, "/pages/:id", .{ .lua = 1 }, .GET, "page");
+    try std.testing.expectError(error.DuplicateRouteName, routes.addNamedRoute(gpa, "/other", .{ .lua = 2 }, .GET, "page"));
+    try std.testing.expectEqualStrings("/pages/:id", routes.named.get("page").?);
+
+    _ = try routes.addNamedRoute(gpa, "/pages/:slug", .{ .lua = 3 }, .GET, "page");
+    try std.testing.expectEqualStrings("/pages/:slug", routes.named.get("page").?);
+    _ = try routes.addRoute(gpa, "/pages/:slug", .{ .lua = 4 }, .GET);
+    try std.testing.expect(!routes.named.contains("page"));
+    _ = try routes.addNamedRoute(gpa, "/other", .{ .lua = 5 }, .GET, "page");
+    try std.testing.expectEqualStrings("/other", routes.named.get("page").?);
 }
 
 test "route segments outlive the route path" {

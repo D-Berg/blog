@@ -62,11 +62,40 @@ twig.post("/contact", function(request)
             headers = { ["Content-Type"] = "text/plain; charset=utf-8" },
         }
     end
-    return { status = 303, headers = { Location = "/contact?submitted=1" } }
+    return twig.redirect("/contact?submitted=1", 303)
 end)
 ```
 
 Twig tries literal path segments before parameters and wildcards, then checks the method on the best matching path. An explicit `HEAD` route takes precedence over the `GET` fallback. A method mismatch returns `405` with `Allow`. Missing routes and static files return `404`.
+
+### Named routes and error pages
+
+Pass a unique name as the last argument to `twig.get`, `twig.post`, or `twig.route`. Use `twig.url_for(name, params?, query?)` to build a site-relative URL from unencoded values. Pass `nil` for `params` to supply only query fields. `twig.redirect(location, status?)` returns a response with a `Location` header and defaults to `302`.
+
+```lua
+twig.get("/articles/:slug", show_article, "article")
+-- /articles/first%20post?preview=true
+local url = twig.url_for("article", { slug = "first post" }, { preview = true })
+
+twig.error_handler(404, function(request)
+    return twig.render("templates/404.lsx", { path = request.path })
+end)
+```
+
+Register `twig.error_handler(404, handler)` for unmatched routes and missing static files, or `twig.error_handler(500, handler)` for server-generated errors such as a failed route handler. The callback receives the request and its response defaults to the registered status. Twig falls back to its built-in page if the callback fails. Debug mode shows the traceback for handler failures.
+
+### Testing a site
+
+Run `twig --test path/to/site` to execute the site's `test.lua`. The script receives an in-memory HTTP client as its first argument. It can call `client:get(path, options?)`, `client:post(path, options?)`, or `client:request(method, path, options?)`. Responses include `status`, `body`, and lowercase `headers`. Use `follow_redirects = true` to follow site-relative redirects such as `/contact?submitted=1`.
+
+```lua
+local client = ...
+local response = client:post("/contact", { form = { email = "ada@example.com" } })
+assert(response.status == 303)
+assert(response.headers.location == "/contact?submitted=1")
+```
+
+Run the [Common Kiln booking test](examples/common-kiln/test.lua) with `zig build run -- --test examples/common-kiln`.
 
 ## JSON requests and responses
 
@@ -98,7 +127,7 @@ Twig keeps up to 256 compiled templates per Lua state. With `--watch` or `--debu
 
 ## Debug request errors
 
-`--debug` enables file watching and shows a read-only Lua traceback in the browser when a handler or LSX template fails. Try `/error` in the routing demo or `/template-error` in the templates demo. Twig returns HTTP 500 and continues serving requests. With debug mode off, browsers receive a generic 500 page and the error goes to the server log. Failures after a response stream starts also go to the server log. [Flask debugging guide](https://flask.palletsprojects.com/en/stable/debugging/)
+`--debug` enables file watching and shows a read-only Lua traceback in the browser when a handler or LSX template fails. Try `/error` in the routing demo or `/template-error` in the templates demo. Twig returns HTTP 500 and continues serving requests. With debug mode off, Twig logs the error and serves the site's custom 500 response or its generic 500 page. Failures after a response stream starts also go to the server log. [Flask debugging guide](https://flask.palletsprojects.com/en/stable/debugging/)
 
 ## Datastar
 

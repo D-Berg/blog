@@ -19,6 +19,7 @@ const error_page = @import("error_page.zig");
 
 const etlua = @embedFile("etlua");
 const lsx_runtime = @embedFile("lsx/render.lua");
+const web_runtime = @embedFile("web.lua");
 const datastar_path = "/_twig/datastar-1.0.5.js";
 const datastar_script_tag = "<script type=\"module\" src=\"" ++ datastar_path ++ "\"></script>";
 const datastar_bundle = "/*!\n" ++ @embedFile("vendor/datastar/LICENSE.md") ++ "\n*/\n" ++
@@ -34,7 +35,7 @@ const Site = struct {
     path: []const u8,
     main_path: []const u8,
     chunk_name: [:0]const u8,
-    initial_script: []const u8,
+    initial_script: ?[]const u8 = null,
     debug: bool,
     color: bool = false,
     revision: Watcher.Revision = .init(0),
@@ -63,7 +64,6 @@ pub fn listen(
         .path = path,
         .main_path = main_lua_path,
         .chunk_name = try std.fmt.allocPrintSentinel(arena, "@{s}", .{main_lua_path}, 0),
-        .initial_script = &.{},
         .debug = options.debug,
         .color = options.debug and (Io.File.stderr().isTty(io) catch false),
     };
@@ -416,6 +416,123 @@ fn loadMain(io: Io, gpa: Allocator, lua: *const zlua.State, site: *const Site) !
     };
 }
 
+pub fn runTests(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) !void {
+    const main_path = try std.fs.path.join(arena, &.{ path, "main.lua" });
+    var site: Site = .{
+        .path = path,
+        .main_path = main_path,
+        .chunk_name = try std.fmt.allocPrintSentinel(arena, "@{s}", .{main_path}, 0),
+        .debug = false,
+        .streams = .{ .limit = 1 },
+    };
+    var pool = try LuaPool.init(io, gpa, &site, 1);
+    defer pool.deinit();
+
+    var lua: zlua.State = .{ .gpa = gpa };
+    try lua.new(0);
+    defer lua.close();
+    lua.openLibs();
+    const test_path = try std.fs.path.join(arena, &.{ path, "test.lua" });
+    lua.loadFile(io, test_path) catch |err| {
+        log.err("Could not load {s}: {s}", .{ test_path, luaErrorMessage(&lua) });
+        return err;
+    };
+
+    try lua.loadBuffer(web_runtime, "@twig/web.lua");
+    try lua.pcall(0, 1, 0);
+    _ = lua.getField(-1, "test_client");
+    lua.remove(-2);
+    var transport: TestTransport = .{ .io = io, .gpa = gpa, .site = &site, .pool = &pool };
+    lua.pushLightUserdata(&transport);
+    lua.pushCClosure(TestTransport.send, 1);
+    try lua.pcall(1, 1, 0);
+    lua.pcall(1, 0, 0) catch |err| {
+        log.err("{s}: {s}", .{ test_path, luaErrorMessage(&lua) });
+        return err;
+    };
+}
+
+const TestTransport = struct {
+    io: Io,
+    gpa: Allocator,
+    site: *Site,
+    pool: *LuaPool,
+
+    fn send(s: ?*zlua.LuaState) callconv(.c) c_int {
+        const lua: zlua.State = .{ .inner = s.? };
+        const self = lua.toUserdataT(TestTransport, lua.upvalueIndex(1)) catch unreachable;
+        const wire = lua.checkLString(1);
+        self.exchange(&lua, wire) catch |err| lua.Lerror("test request failed: %s", .{@errorName(err).ptr});
+        return 1;
+    }
+
+    fn exchange(self: *TestTransport, lua: *const zlua.State, wire: []const u8) !void {
+        var arena_impl: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+
+        var input: Io.Reader = .fixed(wire);
+        var output: Io.Writer.Allocating = .init(arena);
+        var server = std.http.Server.init(&input, &output.writer);
+        const request = try server.receiveHead();
+        const method = request.head.method;
+        var request_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer request_arena.deinit();
+        _ = try handleRequest(self.io, &request_arena, self.site, self.pool, .{ .ip4 = .loopback(0) }, request, null);
+
+        var response_input: Io.Reader = .fixed(output.written());
+        var response_reader: std.http.Reader = .{
+            .in = &response_input,
+            .interface = undefined,
+            .state = .ready,
+            .max_head_len = output.written().len,
+            .side = .response,
+        };
+        const head = try std.http.Client.Response.Head.parse(try response_reader.receiveHead());
+
+        lua.createTable(0, 3);
+        lua.pushInteger(@backingInt(head.status));
+        lua.setField(-2, "status");
+        lua.createTable(0, 8);
+        const headers = lua.getTop();
+        var iter = head.iterateHeaders();
+        while (iter.next()) |header| {
+            const name = try arena.dupeSentinel(u8, header.name, 0);
+            for (name) |*byte| byte.* = std.ascii.toLower(byte.*);
+            switch (lua.getField(headers, name)) {
+                .nil => {
+                    lua.pop(1);
+                    _ = lua.pushLString(header.value);
+                },
+                .string => {
+                    lua.createTable(2, 0);
+                    lua.pushValue(-2);
+                    lua.rawSetI(-2, 1);
+                    lua.remove(-2);
+                    _ = lua.pushLString(header.value);
+                    lua.rawSetI(-2, 2);
+                },
+                .table => {
+                    _ = lua.pushLString(header.value);
+                    lua.rawSetI(-2, @intCast(lua.rawLen(-2) + 1));
+                },
+                else => unreachable,
+            }
+            lua.setField(headers, name);
+        }
+        lua.setField(-2, "headers");
+
+        var transfer_buffer: [4096]u8 = undefined;
+        const body = if (method == .HEAD or head.status == .no_content or head.status == .not_modified)
+            ""
+        else
+            try response_reader.bodyReader(&transfer_buffer, head.transfer_encoding, head.content_length)
+                .allocRemaining(arena, .unlimited);
+        _ = lua.pushLString(body);
+        lua.setField(-2, "body");
+    }
+};
+
 fn luaErrorMessage(lua: *const zlua.State) []const u8 {
     if (lua.getTop() == 0) return "no error message";
     return switch (lua.typeOf(-1)) {
@@ -551,7 +668,7 @@ fn handleRequest(
     };
     const request = http.Request.read(io, arena, &req, connections.unix) catch |err| {
         try io.checkCancel();
-        const timed_out = if (connections.unix) (reader orelse unreachable).timed_out else false;
+        const timed_out = if (reader) |r| r.timed_out else false;
         const status: std.http.Status = switch (@as(anyerror, err)) {
             error.StreamTooLong => .payload_too_large,
             error.HttpExpectationFailed => .expectation_failed,
@@ -666,10 +783,12 @@ fn dispatch(
     const handler = switch (match) {
         .handler => |handler| handler,
         .not_found => {
-            try req.respond(not_found, .{
-                .status = .not_found,
-                .extra_headers = &.{.{ .name = "Content-Type", .value = "text/html; charset=utf-8" }},
-            });
+            if (!try respondCustomError(arena, worker.active, req, request, params, null, .not_found)) {
+                try req.respond(not_found, .{
+                    .status = .not_found,
+                    .extra_headers = &.{.{ .name = "Content-Type", .value = "text/html; charset=utf-8" }},
+                });
+            }
             return .{ .status = .not_found };
         },
         .method_not_allowed => |methods| {
@@ -694,12 +813,27 @@ fn dispatch(
 
     if (handler == .static_dir) {
         const directory = try arena.dupe(u8, handler.static_dir);
+        const custom_not_found = worker.active.ctx.on_not_found != null;
+        const custom_failure = !site.debug and worker.active.ctx.on_internal_server_error != null;
         // Route parameter keys belong to the VM's router. Keep just the value
         // from the request arena before returning the VM to the pool.
         const relative = params.get("path").?;
         lua_sites.release(io, worker);
         leased = false;
-        return .{ .status = try static_files.respond(io, arena, site.path, directory, relative, req, request) };
+        const status = try static_files.respond(io, arena, site.path, directory, relative, req, request);
+        if (status == .not_found or status == .internal_server_error) {
+            if (if (status == .not_found) custom_not_found else custom_failure) {
+                const error_worker = try lua_sites.lease(io, site);
+                defer lua_sites.release(io, error_worker);
+                try error_worker.refresh(site);
+                var static_params: router.Params = .empty;
+                try static_params.put(arena, "path", relative);
+                if (try respondCustomError(arena, error_worker.active, req, request, static_params, fields, status))
+                    return .{ .status = status };
+            }
+            try respondText(req, status, true);
+        }
+        return .{ .status = status };
     }
 
     const stack = lua.getTop();
@@ -716,7 +850,7 @@ fn dispatch(
 
     lua.pcall(1, 1, traceback) catch {
         try io.checkCancel();
-        try error_page.respond(req, request.path, worker.active.ctx.gpa, site.debug, luaErrorMessage(lua));
+        try respondHandlerError(arena, worker.active, req, request, params, fields, luaErrorMessage(lua));
         return .{ .status = .internal_server_error };
     };
 
@@ -742,16 +876,91 @@ fn dispatch(
         return .{ .status = .ok, .close = true };
     }
 
-    const response = http.Response.fromLua(lua, arena, request.path) catch |err| switch (err) {
+    const response = http.Response.fromLua(lua, arena, request.path, .ok) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             const message = try std.fmt.allocPrint(arena, "Invalid Twig handler response: {t}", .{err});
-            try error_page.respond(req, request.path, worker.active.ctx.gpa, site.debug, message);
+            try respondHandlerError(arena, worker.active, req, request, params, fields, message);
             return .{ .status = .internal_server_error };
         },
     };
     try response.send(req);
     return .{ .status = response.status };
+}
+
+fn respondHandlerError(
+    arena: Allocator,
+    active: *LuaSite,
+    req: *std.http.Server.Request,
+    request: http.Request,
+    params: router.Params,
+    fields: http.Request.DecodedFields,
+    message: []const u8,
+) !void {
+    if (try respondCustomError(arena, active, req, request, params, fields, .internal_server_error)) {
+        log.err("{t} {s} failed: {s}", .{ request.method, request.path, message });
+    } else {
+        try error_page.respond(req, request.path, active.ctx.gpa, active.ctx.debug, message);
+    }
+}
+
+fn respondCustomError(
+    arena: Allocator,
+    active: *LuaSite,
+    req: *std.http.Server.Request,
+    request: http.Request,
+    params: router.Params,
+    decoded: ?http.Request.DecodedFields,
+    status: std.http.Status,
+) !bool {
+    const ctx = &active.ctx;
+    const reference = switch (status) {
+        .not_found => ctx.on_not_found,
+        .internal_server_error => if (ctx.debug) null else ctx.on_internal_server_error,
+        else => unreachable,
+    } orelse return false;
+    const fields = decoded orelse request.decodeFields(arena) catch |err| switch (err) {
+        error.InvalidEncoding, error.InvalidSignals => return false,
+        else => return err,
+    };
+
+    const lua = &active.lua;
+    const stack = lua.getTop();
+    defer lua.pop(lua.getTop() - stack);
+    const traceback = pushTraceback(lua, ctx.traceback);
+    _ = lua.rawGetI(zlua.REGISTRYINDEX, reference);
+    request.pushLua(lua, params, fields) catch |err| switch (err) {
+        error.InvalidSignals => return false,
+        else => return err,
+    };
+    lua.pcall(1, 1, traceback) catch {
+        try ctx.io.checkCancel();
+        log.warn("Custom {d} handler failed: {s}", .{ @backingInt(status), luaErrorMessage(lua) });
+        return false;
+    };
+    var response = http.Response.fromLua(lua, arena, "", status) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            log.warn("Invalid custom {d} response: {t}", .{ @backingInt(status), err });
+            return false;
+        },
+    };
+    if (response.status != status) {
+        log.warn("Custom {d} handler returned status {d}", .{ @backingInt(status), @backingInt(response.status) });
+        return false;
+    }
+    if (status == .internal_server_error) {
+        for (response.headers) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "cache-control")) break;
+        } else {
+            response.headers = try std.mem.concat(arena, std.http.Header, &.{
+                response.headers,
+                &.{.{ .name = "Cache-Control", .value = "no-store" }},
+            });
+        }
+    }
+    try response.send(req);
+    return true;
 }
 
 fn respondText(req: *std.http.Server.Request, status: std.http.Status, keep_alive: bool) !void {
@@ -885,6 +1094,8 @@ const LuaContext = struct {
     router: *Router,
     debug: bool = false,
     traceback: ?zlua.Idx = null,
+    on_not_found: ?zlua.Idx = null,
+    on_internal_server_error: ?zlua.Idx = null,
     db_ctx: db.Context,
     templates: std.StringHashMapUnmanaged([]const u8) = .empty,
 
@@ -924,12 +1135,12 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
         \\end
         \\
         \\local M = table.create(0, 9)
-        \\M.get = function(path, handler)
-        \\  return M.route(path, "GET", handler)
+        \\M.get = function(path, handler, name)
+        \\  return M.route(path, "GET", handler, name)
         \\end
         \\
-        \\M.post = function(path, handler)
-        \\  return M.route(path, "POST", handler)
+        \\M.post = function(path, handler, name)
+        \\  return M.route(path, "POST", handler, name)
         \\end
         \\
         \\M.datastar = {
@@ -967,6 +1178,21 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.pushLightUserdata(ctx);
     lua.pushCClosure(twig_register_route, 1);
     lua.setField(twig, "route");
+
+    lua.pushLightUserdata(ctx);
+    lua.pushCClosure(twig_error_handler, 1);
+    lua.setField(twig, "error_handler");
+
+    lua.loadBuffer(web_runtime, "@twig/web.lua") catch |err| @panic(@errorName(err));
+    lua.pcall(0, 1, 0) catch |err| @panic(@errorName(err));
+    _ = lua.getField(-1, "redirect");
+    lua.setField(twig, "redirect");
+    _ = lua.getField(-1, "url_builder");
+    lua.pushLightUserdata(ctx);
+    lua.pushCClosure(twig_route_pattern, 1);
+    lua.pcall(1, 1, 0) catch |err| @panic(@errorName(err));
+    lua.setField(twig, "url_for");
+    lua.pop(1);
 
     lua.pushLightUserdata(ctx);
     lua.pushCClosure(twig_render_lsx, 1);
@@ -1025,12 +1251,16 @@ fn twig_register_route(s: ?*zlua.LuaState) callconv(.c) c_int {
         lua.Lerror("%s", .{@errorName(err).ptr});
     };
 
-    const path = lua.checkString(1);
+    const path = lua.checkLString(1);
     const method_str = lua.checkString(2);
     lua.checkType(3, .function);
+    const name = if (lua.getTop() < 4 or lua.typeOf(4) == .nil) null else name: {
+        lua.checkType(4, .string);
+        break :name lua.toLString(4);
+    };
     lua.pushValue(3); // copy handler function onto stack
 
-    twigRegisterRoute(&lua, ctx, path, method_str) catch |err| {
+    twigRegisterRoute(&lua, ctx, path, method_str, name) catch |err| {
         lua.Lerror("Failed to register route: %s", .{@errorName(err).ptr});
     };
 
@@ -1040,8 +1270,9 @@ fn twig_register_route(s: ?*zlua.LuaState) callconv(.c) c_int {
 fn twigRegisterRoute(
     lua: *const zlua.State,
     ctx: *const LuaContext,
-    path: [:0]const u8,
+    path: []const u8,
     method_str: [:0]const u8,
+    name: ?[]const u8,
 ) !void {
     const handler = lua.ref(zlua.REGISTRYINDEX); // store handler into registry
     errdefer lua.unref(zlua.REGISTRYINDEX, handler);
@@ -1050,8 +1281,32 @@ fn twigRegisterRoute(
         return error.UnknownMethod;
     };
 
-    if (try ctx.router.addRoute(ctx.gpa, path, .{ .lua = handler }, method)) |previous|
+    if (try ctx.router.addNamedRoute(ctx.gpa, path, .{ .lua = handler }, method, name)) |previous|
         releaseRoute(ctx.gpa, lua, previous);
+}
+
+fn twig_route_pattern(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch unreachable;
+    lua.checkType(1, .string);
+    const pattern = ctx.router.named.get(lua.toLString(1)) orelse lua.Lerror("unknown route name", .{});
+    _ = lua.pushLString(pattern);
+    return 1;
+}
+
+fn twig_error_handler(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch unreachable;
+    const slot = switch (lua.checkInteger(1)) {
+        404 => &ctx.on_not_found,
+        500 => &ctx.on_internal_server_error,
+        else => lua.Lerror("twig.error_handler supports status 404 or 500", .{}),
+    };
+    lua.checkType(2, .function);
+    lua.pushValue(2);
+    if (slot.*) |previous| lua.unref(zlua.REGISTRYINDEX, previous);
+    slot.* = lua.ref(zlua.REGISTRYINDEX);
+    return 0;
 }
 
 // Register a directory as a wildcard GET route. For example,

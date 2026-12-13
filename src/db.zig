@@ -3,7 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zlua = @import("zlua");
 
-const http = @import("http.zig");
+const json = @import("json.zig");
 const sqlite = @import("db/sqlite.zig");
 const postgres = @import("db/postgres.zig");
 
@@ -382,7 +382,7 @@ fn readLuaValue(lua: *const zlua.State, arena: Allocator, idx: i32) !Value {
         .string => .{ .text = try arena.dupe(u8, lua.toLString(idx)) },
         .light_userdata => blk: {
             const ptr = lua.toUserdata(idx);
-            if (ptr == @as(?*anyopaque, @ptrCast(&db_null_sentinel)) or ptr == http.jsonNullPtr()) {
+            if (ptr == @as(?*anyopaque, @ptrCast(&db_null_sentinel)) or ptr == json.nullPtr()) {
                 break :blk .null;
             }
             return error.UnsupportedParamType;

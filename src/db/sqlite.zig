@@ -199,7 +199,7 @@ fn bindParams(
     params: []const db.Value,
     err_msg: *?[]u8,
 ) !void {
-    const transient: c.sqlite3_destructor_type = @ptrFromInt(std.math.maxInt(usize));
+    // The callers finalize the statement before releasing the parameter buffers.
     for (params, 1..) |param, idx| {
         const i: c_int = @intCast(idx);
         const rc = switch (param) {
@@ -207,8 +207,8 @@ fn bindParams(
             .boolean => |v| c.sqlite3_bind_int64(stmt, i, if (v) 1 else 0),
             .integer => |v| c.sqlite3_bind_int64(stmt, i, v),
             .float => |v| c.sqlite3_bind_double(stmt, i, v),
-            .text => |v| c.sqlite3_bind_text(stmt, i, if (v.len == 0) "" else v.ptr, @intCast(v.len), transient),
-            .blob => |v| c.sqlite3_bind_blob(stmt, i, if (v.len == 0) "" else v.ptr, @intCast(v.len), transient),
+            .text => |v| c.sqlite3_bind_text(stmt, i, if (v.len == 0) "" else v.ptr, @intCast(v.len), null),
+            .blob => |v| c.sqlite3_bind_blob(stmt, i, if (v.len == 0) "" else v.ptr, @intCast(v.len), null),
         };
         if (rc != c.SQLITE_OK) {
             setError(arena, err_msg, h);

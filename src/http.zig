@@ -4,24 +4,13 @@ const Allocator = std.mem.Allocator;
 const zlua = @import("zlua");
 const lsx = @import("lsx.zig");
 const router = @import("router.zig");
+const json = @import("json.zig");
 
 const ServerRequest = std.http.Server.Request;
 const Header = std.http.Header;
 const max_body_size = 1024 * 1024;
-const max_signal_depth = 32;
-var json_null: u8 = 0;
-
-extern fn lua_checkstack(state: *zlua.LuaState, count: c_int) c_int;
 extern fn lua_rawget(state: *zlua.LuaState, index: c_int) c_int;
 extern fn lua_next(state: *zlua.LuaState, index: c_int) c_int;
-
-pub fn pushJsonNull(lua: *const zlua.State) void {
-    lua.pushLightUserdata(&json_null);
-}
-
-pub fn jsonNullPtr() ?*anyopaque {
-    return @ptrCast(&json_null);
-}
 
 pub const Request = struct {
     method: std.http.Method,
@@ -31,7 +20,7 @@ pub const Request = struct {
     content_type: []const u8,
     body: []const u8,
 
-    pub fn read(io: Io, arena: Allocator, req: *ServerRequest) !Request {
+    pub fn read(io: Io, arena: Allocator, req: *ServerRequest, comptime socket_deadline: bool) !Request {
         if (req.head.expect) |expect| {
             if (!std.mem.eql(u8, expect, "100-continue")) return error.HttpExpectationFailed;
         }
@@ -54,7 +43,12 @@ pub const Request = struct {
             });
         }
 
-        const body = if (has_body) try readBody(io, arena, req) else "";
+        const body = if (!has_body)
+            ""
+        else if (socket_deadline)
+            try collectBody(arena, req)
+        else
+            try readBody(io, arena, req);
         if (!has_body) req.head.content_length = null;
         return .{
             .method = req.head.method,
@@ -66,16 +60,26 @@ pub const Request = struct {
         };
     }
 
-    pub fn pushLua(self: Request, arena: Allocator, lua: *const zlua.State, params: router.Params) !void {
-        // Nested signals can use a key and a value per level.
-        if (lua_checkstack(lua.inner, 2 * max_signal_depth + 16) == 0) return error.OutOfMemory;
-        const query = try parseFields(arena, self.raw_query);
-        const form = if (isMediaType(self.content_type, "application/x-www-form-urlencoded"))
-            try parseFields(arena, self.body)
-        else
-            Fields.empty;
-        const signals = try self.datastarSignals(arena, query);
+    pub const DecodedFields = struct {
+        query: Fields,
+        form: Fields,
+        signals: ?std.json.Value,
+    };
 
+    pub fn decodeFields(self: Request, arena: Allocator) !DecodedFields {
+        const query = try parseFields(arena, self.raw_query);
+        return .{
+            .query = query,
+            .form = if (isMediaType(self.content_type, "application/x-www-form-urlencoded"))
+                try parseFields(arena, self.body)
+            else
+                Fields.empty,
+            .signals = try self.datastarSignals(arena, query),
+        };
+    }
+
+    pub fn pushLua(self: Request, lua: *const zlua.State, params: router.Params, fields: DecodedFields) !void {
+        try json.checkStack(lua);
         lua.createTable(0, 8);
         const request = lua.getTop();
         _ = lua.pushLString(@tagName(self.method));
@@ -86,9 +90,9 @@ pub const Request = struct {
         lua.setField(request, "body");
         pushFields(lua, params);
         lua.setField(request, "params");
-        pushFields(lua, query);
+        pushFields(lua, fields.query);
         lua.setField(request, "query");
-        pushFields(lua, form);
+        pushFields(lua, fields.form);
         lua.setField(request, "form");
 
         lua.createTable(0, self.headers.len);
@@ -96,8 +100,8 @@ pub const Request = struct {
         for (self.headers) |header| pushField(lua, headers, header.name, header.value);
         lua.setField(request, "headers");
 
-        if (signals) |value| {
-            try pushJson(lua, value, 0);
+        if (fields.signals) |value| {
+            json.pushValue(lua, value, 0) catch return error.InvalidSignals;
             lua.setField(request, "signals");
         }
     }
@@ -118,9 +122,7 @@ pub const Request = struct {
             else
                 return .{ .object = .{} },
         };
-        const result = std.json.parseFromSliceLeaky(std.json.Value, arena, encoded, .{
-            .duplicate_field_behavior = .use_last,
-        }) catch |err| switch (err) {
+        const result = json.parse(arena, encoded) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSignals,
         };
@@ -207,39 +209,6 @@ fn pushFields(lua: *const zlua.State, fields: Fields) void {
     const table = lua.getTop();
     var iter = fields.iterator();
     while (iter.next()) |entry| pushField(lua, table, entry.key_ptr.*, entry.value_ptr.*);
-}
-
-fn pushJson(lua: *const zlua.State, value: std.json.Value, depth: usize) error{InvalidSignals}!void {
-    if (depth >= max_signal_depth) return error.InvalidSignals;
-    switch (value) {
-        .null => pushJsonNull(lua),
-        .bool => |boolean| lua.pushBoolean(boolean),
-        .integer => |number| lua.pushInteger(number),
-        .float => |number| {
-            if (!std.math.isFinite(number)) return error.InvalidSignals;
-            lua.pushNumber(number);
-        },
-        .string => |string| _ = lua.pushLString(string),
-        .number_string => return error.InvalidSignals,
-        .array => |array| {
-            lua.createTable(array.items.len, 0);
-            const table = lua.getTop();
-            for (array.items, 1..) |item, i| {
-                try pushJson(lua, item, depth + 1);
-                lua.rawSetI(table, @intCast(i));
-            }
-        },
-        .object => |object| {
-            lua.createTable(0, object.count());
-            const table = lua.getTop();
-            var iter = object.iterator();
-            while (iter.next()) |entry| {
-                _ = lua.pushLString(entry.key_ptr.*);
-                try pushJson(lua, entry.value_ptr.*, depth + 1);
-                lua.setTable(table);
-            }
-        },
-    }
 }
 
 const managed_headers = std.StaticStringMap(void).initComptime(.{

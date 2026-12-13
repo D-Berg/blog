@@ -30,6 +30,7 @@ For a site in a separate workspace, export the embedded definitions with `twig -
 | Interline | An interactive departures board with a live station simulation streamed from Twig | `http://127.0.0.1:6972` |
 | Flask-style routing | Hello World, a URL parameter, GET and POST on the same URL, and a deliberate Lua error | `http://127.0.0.1:6973` |
 | Flask-style templates | An LSX greeting, static CSS, and a deliberate missing-template error | `http://127.0.0.1:6974` |
+| JSON API | JSON responses, request decoding, and input validation | `http://127.0.0.1:6976` |
 
 Run each demo in its own terminal.
 
@@ -39,6 +40,7 @@ zig build run -- --watch examples/common-kiln
 zig build run -- --watch examples/interline
 zig build run -- --debug examples/flask_routing
 zig build run -- --debug examples/flask_templates
+zig build run -- examples/json-api
 ```
 
 The two Flask-style demos adapt the routing, HTTP methods, templates, and static-file examples to Lua and LSX. [Flask quickstart](https://flask.palletsprojects.com/en/stable/quickstart/)
@@ -66,9 +68,33 @@ end)
 
 Twig tries literal path segments before parameters and wildcards, then checks the method on the best matching path. An explicit `HEAD` route takes precedence over the `GET` fallback. A method mismatch returns `405` with `Allow`. Missing routes and static files return `404`.
 
+## JSON requests and responses
+
+Return `twig.json(value, status)` from a handler to send an `application/json` response. The status defaults to `200`. Use `twig.json.decode(request.body)` to read JSON input and check the second return value for a parsing error.
+
+```lua
+local twig = require("twig")
+
+twig.post("/echo", function(request)
+    local value, err = twig.json.decode(request.body)
+    if err then
+        return twig.json({ error = "Malformed JSON" }, 400)
+    end
+    return twig.json(value)
+end)
+```
+
+Use `twig.json.encode(value)` when you only need JSON text. `twig.json.null` is the same sentinel as `twig.json_null`. An empty Lua table encodes as `{}`, and `twig.json.array()` creates an empty array that encodes as `[]`. Try the [JSON API example](examples/json-api/main.lua) for content-type checks and field validation.
+
+## Static files
+
+`twig.static("/assets", "static")` serves GET and HEAD requests from the site's `static` directory under `/assets`. Twig streams regular files and returns an ETag. Requests with a matching `If-None-Match` receive `304 Not Modified`. Paths inside the static directory cannot traverse symlinks.
+
 ## LSX interpolation
 
 LSX escapes interpolated strings in text and quoted HTML attributes. Pass trusted markup to `twig.raw(html)` when you want to insert it as a child, including markup returned by another `twig.render` call. Use trusted values for executable attributes, script and style content, and URL schemes.
+
+Twig keeps up to 256 compiled templates per Lua state. With `--watch` or `--debug`, a site reload clears that state's cache. Restart a server running without file watching to load template edits.
 
 ## Debug request errors
 
@@ -98,7 +124,13 @@ The simulation returns `twig.datastar.stream(function(patch) ... end)` from a ro
 zig build run -- --watch examples/simple
 ```
 
-On Linux and macOS, `--watch` scans the site directory every 250 ms, including nested directories. It detects edits, additions, replacements, and deletions. It skips `.git` directories and does not follow symlinks inside the site. Each HTTP worker reloads its Lua routes on its next request and keeps its previous Lua state if loading or running `main.lua` fails. Refresh the browser to see changes. Restart the server after changing settings in `config.lua`.
+On Linux and macOS, `--watch` scans the site directory every 250 ms, including nested directories. It detects edits, additions, replacements, and deletions. It skips `.git` directories and does not follow symlinks inside the site. Each Lua state reloads its routes the next time it handles a request and keeps its previous state if loading or running `main.lua` fails. Refresh the browser to see changes. Restart the server after changing settings in `config.lua`.
+
+## Connection timeouts and shutdown
+
+On Unix, Twig parks idle connections in a POSIX poll loop and closes them after five seconds. It gives request headers five seconds and a stalled write five seconds. Windows uses timed standard-library I/O, with a one-second idle timeout between keep-alive requests. Route registration accepts up to 128 path segments.
+
+On Unix, SIGINT or SIGTERM stops accepting connections, closes queued connections, and gives in-flight requests up to ten seconds to finish. On Windows, Ctrl+C and Ctrl+Break initiate the same drain.
 
 ## Run under systemd
 

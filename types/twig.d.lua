@@ -27,6 +27,27 @@
 ---@alias Twig.Stream fun(patch: Twig.Patch)
 ---@alias Twig.Handler fun(request: Twig.Request): string|number|Twig.Response|Twig.Stream
 
+---@class Twig.JsonModule
+---@overload fun(value: Twig.JsonValue|nil, status?: integer): Twig.Response
+---@field null Twig.JsonNull JSON null sentinel, equal to twig.json_null.
+local json = {}
+
+---Encode a Lua value as JSON. Invalid values raise a Lua error.
+---@param value Twig.JsonValue|nil
+---@return string
+function json.encode(value) end
+
+---Decode a JSON document. Invalid input returns nil and an error message.
+---@param source string
+---@return Twig.JsonValue? value
+---@return string? message
+function json.decode(source) end
+
+---Mark a table as an array, or create an empty JSON array when omitted.
+---@param values? Twig.JsonValue[]
+---@return Twig.JsonValue[]
+function json.array(values) end
+
 ---@class Twig.Datastar
 local datastar = {}
 
@@ -129,7 +150,8 @@ local db_module = {}
 function db_module.open(dsn) end
 
 ---@class Twig
----@field json_null Twig.JsonNull Sentinel for a JSON null in Datastar signals.
+---@field json_null Twig.JsonNull Sentinel for a JSON null.
+---@field json Twig.JsonModule JSON encoding, decoding, and HTTP responses.
 ---@field datastar Twig.Datastar Bundled Datastar helpers.
 ---@field log Twig.Logger Site logger (callable as info, or via .debug, .info, .warn, .error, .err).
 ---@field db Twig.DbModule Embedded SQLite3 and PostgreSQL database client.

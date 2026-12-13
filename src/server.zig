@@ -7,10 +7,13 @@ const log = std.log.scoped(.server);
 const zlua = @import("zlua");
 
 const http = @import("http.zig");
+const json = @import("json.zig");
+const connections = @import("connections.zig");
 const db = @import("db.zig");
 const router = @import("router.zig");
 const Router = router.Router;
 const lsx = @import("lsx.zig");
+const static_files = @import("static_files.zig");
 const Watcher = @import("watch.zig");
 const error_page = @import("error_page.zig");
 
@@ -20,12 +23,6 @@ const datastar_path = "/_twig/datastar-1.0.5.js";
 const datastar_script_tag = "<script type=\"module\" src=\"" ++ datastar_path ++ "\"></script>";
 const datastar_bundle = "/*!\n" ++ @embedFile("vendor/datastar/LICENSE.md") ++ "\n*/\n" ++
     @embedFile("vendor/datastar/datastar.js");
-
-const Event = union(enum) {
-    connection: Io.net.Stream,
-    should_close,
-    worker_failed: usize,
-};
 
 const Config = struct {
     addr: []const u8,
@@ -157,12 +154,8 @@ pub fn listen(
     const n_workers = 4 * (std.Thread.getCpuCount() catch 1);
     site.streams.limit = @min(config.max_streams orelse n_workers / 4, n_workers - 1);
 
-    const queue_size = 65_546;
-
-    const work_queue_buf = try gpa.alloc(Io.net.Stream, @max(n_workers, queue_size));
-    defer gpa.free(work_queue_buf);
-
-    var work_queue: Io.Queue(Io.net.Stream) = .init(work_queue_buf);
+    var lua_sites = try LuaPool.init(io, gpa, &site, n_workers);
+    defer lua_sites.deinit();
 
     var tcp_server = try address.listen(io, .{
         .mode = .stream,
@@ -170,153 +163,226 @@ pub fn listen(
         .kernel_backlog = 1024,
         .reuse_address = true,
     });
-    defer tcp_server.deinit(io);
+    var listener_open = true;
+    defer if (listener_open) tcp_server.deinit(io);
 
-    // Validate the site before serving and hand the initialized state to one worker.
-    var prepared: ?*LuaSite = try LuaSite.create(io, gpa, &site, site.initial_script);
-    defer if (prepared) |lua_site| lua_site.destroy();
+    var work_buf: [512]*connections.Connection = undefined;
+    var parked_buf: [1024]*connections.Connection = undefined;
+    var events_buf: [4]connections.Event = undefined;
+    var pool = try connections.Pool.init(io, gpa, &work_buf, &parked_buf, &events_buf);
+    defer pool.deinit();
 
-    var event_queue_buf: [100]Event = undefined;
-    var event_queue: Io.Queue(Event) = .init(&event_queue_buf);
+    const signals = try connections.Signals.install(&pool);
+    defer signals.restore();
 
     var group: Io.Group = .init;
     defer group.cancel(io);
+    for (0..n_workers + n_workers / 2) |_| try group.concurrent(io, workerLoop, .{ &pool, &site, &lua_sites });
 
-    for (0..n_workers) |id| {
-        try group.concurrent(io, Worker, .{
-            io,
-            gpa,
-            &work_queue,
-            &event_queue,
-            id,
-            &site,
-            prepared,
-        });
-        prepared = null;
+    var monitor = try io.concurrent(
+        if (connections.unix) connections.Pool.watch else connections.Signals.watch,
+        .{&pool},
+    );
+    defer {
+        pool.stop();
+        if (connections.unix) monitor.await(io) else monitor.cancel(io);
     }
 
-    var accept_loop = try io.concurrent(acceptLoop, .{ io, &tcp_server, &event_queue });
-    defer accept_loop.cancel(io) catch {};
-
-    var signal_handler = try io.concurrent(signalHandler, .{ io, &event_queue });
-    defer signal_handler.cancel(io) catch {};
+    var accept_loop = try io.concurrent(connections.Pool.accept, .{ &pool, &tcp_server });
+    defer accept_loop.cancel(io);
 
     log.info("listening on http://{f}", .{address});
-
-    while (event_queue.getOne(io)) |event| switch (event) {
-        .connection => |stream| {
-            errdefer stream.close(io);
-            try work_queue.putOne(io, stream);
-        },
-        .should_close => {
-            log.info("shutting down", .{});
-            return;
-        },
-        .worker_failed => |id| {
-            log.err("worker({d}) failed, shutting down", .{id});
-            std.debug.dumpCurrentStackTrace(.{});
-            return error.WorkerFailed;
-        },
-    } else |err| switch (err) {
-        inline else => |e| {
-            log.err("event queue failed: {t}", .{e});
-            return e;
-        },
+    const event = try pool.events.getOne(io);
+    log.info("shutting down", .{});
+    accept_loop.cancel(io);
+    tcp_server.deinit(io);
+    listener_open = false;
+    pool.stop();
+    if (connections.unix) monitor.await(io) else monitor.cancel(io);
+    pool.discardQueued();
+    var grace_timer = try io.concurrent(shutdownDeadline, .{io});
+    defer grace_timer.cancel(io);
+    try group.await(io);
+    switch (event) {
+        .shutdown => {},
+        .failed => |err| return err,
     }
 }
 
-fn acceptLoop(io: Io, io_server: *Io.net.Server, event_queue: *Io.Queue(Event)) !void {
+fn shutdownDeadline(io: Io) void {
+    io.sleep(.fromSeconds(10), .awake) catch return;
+    log.warn("shutdown grace period expired", .{});
+    std.process.exit(1);
+}
+
+fn workerLoop(pool: *connections.Pool, site: *Site, lua_sites: *LuaPool) Io.Cancelable!void {
+    const io = pool.io;
+    var arena: std.heap.ArenaAllocator = .init(pool.gpa);
+    defer arena.deinit();
     while (true) {
-        const stream = try io_server.accept(io);
-        errdefer stream.close(io);
-
-        try event_queue.putOne(io, .{ .connection = stream });
-    }
-}
-
-var should_close: std.atomic.Value(bool) = .init(false);
-var n_reqs: std.atomic.Value(usize) = .init(0);
-fn shutdown(_: std.posix.SIG) callconv(.c) void {
-    should_close.store(true, .release);
-    if (n_reqs.fetchAdd(1, .acquire) > 1) std.process.exit(1);
-}
-
-fn signalHandler(io: Io, event_queue: *Io.Queue(Event)) !void {
-    std.posix.sigaction(std.posix.SIG.INT, &.{
-        .handler = .{ .handler = shutdown },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    }, null);
-    std.posix.sigaction(std.posix.SIG.TERM, &.{
-        .handler = .{ .handler = shutdown },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    }, null);
-
-    while (!should_close.load(.acquire)) {
-        try io.sleep(.fromMilliseconds(10), .real);
-    }
-    try event_queue.putOne(io, .should_close);
-}
-
-fn Worker(
-    io: Io,
-    gpa: Allocator,
-    work_queue: *Io.Queue(Io.net.Stream),
-    event_queue: *Io.Queue(Event),
-    id: usize,
-    site: *Site,
-    prepared: ?*LuaSite,
-) Io.Cancelable!void {
-    workerInner(io, gpa, work_queue, site, prepared) catch |err| {
-        switch (err) {
-            Io.Cancelable.Canceled => {},
+        const conn = pool.work.getOne(io) catch |err| switch (err) {
+            error.Closed => return,
+            error.Canceled => return error.Canceled,
+        };
+        var owned = true;
+        defer if (owned) conn.close(io, pool.gpa);
+        if (pool.stopping.load(.acquire)) return;
+        const keep_alive = serveConnection(pool, site, lua_sites, &arena, conn) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.ReadFailed, error.WriteFailed => continue,
             else => {
-                log.err("worker({d}) failed: {t}", .{ id, err });
-                event_queue.putOneUncancelable(io, .{ .worker_failed = id }) catch {};
+                log.warn("Connection failed: {t}", .{err});
+                continue;
             },
+        };
+        if (connections.unix and keep_alive and !pool.stopping.load(.acquire)) {
+            pool.park(conn) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
+            owned = false;
         }
-        return Io.Cancelable.Canceled;
-    };
-}
-
-fn workerInner(
-    io: Io,
-    gpa: Allocator,
-    work_queue: *Io.Queue(Io.net.Stream),
-    site: *Site,
-    prepared: ?*LuaSite,
-) !void {
-    var worker: ?WorkerSite = if (prepared) |lua_site| .{ .active = lua_site } else null;
-    defer if (worker) |*state| state.active.destroy();
-
-    var arena_impl: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_impl.deinit();
-
-    var read_buf: [8192]u8 = undefined;
-    var write_buf: [8192]u8 = undefined;
-
-    while (true) {
-        const stream = work_queue.getOne(io) catch |err| switch (err) {
-            Io.Cancelable.Canceled => |e| return e, // propegate cancelation
-            else => break,
-        };
-        defer stream.close(io);
-
-        if (worker == null) worker = .{ .active = try LuaSite.create(io, gpa, site, site.initial_script) };
-
-        var reader = stream.reader(io, &read_buf);
-        const in = &reader.interface;
-
-        var writer = stream.writer(io, &write_buf);
-        const out = &writer.interface;
-
-        handleConnection(io, &arena_impl, site, &worker.?, stream.socket.address, in, out) catch |err| switch (err) {
-            error.WriteFailed => try io.checkCancel(),
-            else => return err,
-        };
     }
 }
+
+fn serveConnection(
+    pool: *connections.Pool,
+    site: *Site,
+    lua_sites: *LuaPool,
+    arena: *std.heap.ArenaAllocator,
+    conn: *connections.Connection,
+) !bool {
+    const io = pool.io;
+    var write_buf: [8192]u8 = undefined;
+    if (connections.unix) {
+        var reader = connections.Reader.init(io, conn);
+        var writer = connections.Writer.init(io, conn, &write_buf);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
+        for (0..8) |_| {
+            if (pool.stopping.load(.acquire)) return false;
+            reader.begin(5000);
+            const req = server.receiveHead() catch return false;
+            if (!try handleRequest(io, arena, site, lua_sites, conn.stream.socket.address, req, &reader))
+                return false;
+            if (!reader.prefetch()) break;
+        }
+        conn.seek = reader.interface.seek;
+        conn.end = reader.interface.end;
+        conn.read_timeout_ms = reader.timeout_set;
+        return true;
+    }
+
+    var reader = conn.stream.reader(io, &conn.input);
+    var writer = connections.WindowsWriter.init(io, conn, &write_buf);
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var idle_ms: i64 = 5000;
+    while (!pool.stopping.load(.acquire)) {
+        const Select = Io.Select(union(enum) {
+            head: std.http.Server.ReceiveHeadError!std.http.Server.Request,
+            timeout: Io.Cancelable!void,
+        });
+        var results: [2]Select.Union = undefined;
+        var select = Select.init(io, &results);
+        const req = receive: {
+            defer select.cancelDiscard();
+            try select.concurrent(.head, std.http.Server.receiveHead, .{&server});
+            try select.concurrent(.timeout, Io.sleep, .{ io, .fromMilliseconds(idle_ms), .awake });
+            switch (try select.await()) {
+                .timeout => |result| {
+                    try result;
+                    return false;
+                },
+                .head => |head| break :receive head catch return false,
+            }
+        };
+        if (!try handleRequest(io, arena, site, lua_sites, conn.stream.socket.address, req, null))
+            return false;
+        idle_ms = 1000;
+    }
+    return false;
+}
+
+const LuaPool = struct {
+    gpa: Allocator,
+    workers: []?WorkerSite,
+    ready_buf: []*WorkerSite,
+    vacant_buf: []*?WorkerSite,
+    ready: Io.Queue(*WorkerSite),
+    vacant: Io.Queue(*?WorkerSite),
+    retry_at: std.atomic.Value(i64) = .init(0),
+
+    fn init(io: Io, gpa: Allocator, site: *const Site, count: usize) !LuaPool {
+        const workers = try gpa.alloc(?WorkerSite, count);
+        errdefer gpa.free(workers);
+        @memset(workers, null);
+        const ready_buf = try gpa.alloc(*WorkerSite, count);
+        errdefer gpa.free(ready_buf);
+        const vacant_buf = try gpa.alloc(*?WorkerSite, count - 1);
+        errdefer gpa.free(vacant_buf);
+        var pool: LuaPool = .{
+            .gpa = gpa,
+            .workers = workers,
+            .ready_buf = ready_buf,
+            .vacant_buf = vacant_buf,
+            .ready = .init(ready_buf),
+            .vacant = .init(vacant_buf),
+        };
+
+        // Execute the entry point once before binding so startup errors still fail fast.
+        workers[0] = .{ .active = try LuaSite.create(io, gpa, site, site.initial_script) };
+        pool.release(io, &workers[0].?);
+        for (workers[1..]) |*slot| pool.vacant.putOneUncancelable(io, slot) catch unreachable;
+        return pool;
+    }
+
+    fn deinit(self: *LuaPool) void {
+        for (self.workers) |slot| if (slot) |worker| worker.active.destroy();
+        self.gpa.free(self.vacant_buf);
+        self.gpa.free(self.ready_buf);
+        self.gpa.free(self.workers);
+    }
+
+    fn lease(self: *LuaPool, io: Io, site: *const Site) Io.Cancelable!*WorkerSite {
+        var ready: [1]*WorkerSite = undefined;
+        if ((self.ready.get(io, &ready, 0) catch |err| switch (err) {
+            error.Closed => unreachable,
+            error.Canceled => return error.Canceled,
+        }) != 0) return ready[0];
+
+        if (Io.Clock.awake.now(io).toMilliseconds() >= self.retry_at.load(.acquire)) {
+            var vacant: [1]*?WorkerSite = undefined;
+            if ((self.vacant.get(io, &vacant, 0) catch |err| switch (err) {
+                error.Closed => unreachable,
+                error.Canceled => return error.Canceled,
+            }) != 0) {
+                if (try self.initializeSlot(io, site, vacant[0])) |worker| return worker;
+            }
+        }
+
+        return self.ready.getOne(io) catch |err| switch (err) {
+            error.Closed => unreachable,
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    fn initializeSlot(self: *LuaPool, io: Io, site: *const Site, slot: *?WorkerSite) Io.Cancelable!?*WorkerSite {
+        const revision = site.revision.load(.acquire);
+        const active = LuaSite.create(io, self.gpa, site, if (revision == 0) site.initial_script else null) catch |err| {
+            defer self.vacant.putOneUncancelable(io, slot) catch unreachable;
+            if (err == error.Canceled) return error.Canceled;
+            const now = Io.Clock.awake.now(io).toMilliseconds();
+            if (self.retry_at.swap(now + 1000, .acq_rel) <= now)
+                log.warn("Could not expand the Lua pool, using existing states: {t}", .{err});
+            return null;
+        };
+        slot.* = .{ .active = active, .revision = revision };
+        return &slot.*.?;
+    }
+
+    fn release(self: *LuaPool, io: Io, worker: *WorkerSite) void {
+        self.ready.putOneUncancelable(io, worker) catch unreachable;
+    }
+};
 
 const WorkerSite = struct {
     active: *LuaSite,
@@ -384,6 +450,7 @@ const LuaSite = struct {
         errdefer {
             lua.close();
             self.router.deinit(gpa);
+            self.ctx.freeTemplates();
         }
         lua.openLibs();
 
@@ -440,6 +507,7 @@ const LuaSite = struct {
         const gpa = self.ctx.gpa;
         self.lua.close();
         self.router.deinit(gpa);
+        self.ctx.freeTemplates();
         gpa.destroy(self);
     }
 };
@@ -449,66 +517,45 @@ const DispatchResult = struct {
     close: bool = false,
 };
 
-fn handleConnection(
+fn handleRequest(
     io: Io,
     arena_impl: *std.heap.ArenaAllocator,
     site: *Site,
-    worker: *WorkerSite,
+    lua_sites: *LuaPool,
     peer: net.IpAddress,
-    in: *Io.Reader,
-    out: *Io.Writer,
-) !void {
-    var server = std.http.Server.init(in, out);
+    received: std.http.Server.Request,
+    reader: ?*connections.Reader,
+) !bool {
+    defer _ = arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 });
     const arena = arena_impl.allocator();
+    var req = received;
+    const method = req.head.method;
+    const version = req.head.version;
+    const target = if (site.debug) try arena.dupe(u8, req.head.target) else "";
 
-    while (true) {
+    if (connections.unix) if (reader) |r| {
+        if ((req.head.content_length orelse 0) != 0 or req.head.transfer_encoding != .none) r.begin(10000);
+    };
+    const request = http.Request.read(io, arena, &req, connections.unix) catch |err| {
         try io.checkCancel();
-        defer _ = arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 });
-
-        const Select = Io.Select(union(enum) {
-            head: std.http.Server.ReceiveHeadError!std.http.Server.Request,
-            timeout: Io.Cancelable!void,
-        });
-        var results: [2]Select.Union = undefined;
-        var select = Select.init(io, &results);
-        var req = receive: {
-            defer select.cancelDiscard();
-            try select.concurrent(.head, std.http.Server.receiveHead, .{&server});
-            try select.concurrent(.timeout, Io.sleep, .{ io, .fromSeconds(5), .awake });
-            switch (try select.await()) {
-                .timeout => |result| {
-                    try result;
-                    return;
-                },
-                .head => |head| break :receive head catch return,
-            }
+        const timed_out = if (connections.unix) (reader orelse unreachable).timed_out else false;
+        const status: std.http.Status = switch (@as(anyerror, err)) {
+            error.StreamTooLong => .payload_too_large,
+            error.HttpExpectationFailed => .expectation_failed,
+            error.BodyTimeout => .request_timeout,
+            error.ReadFailed => if (timed_out) .request_timeout else .bad_request,
+            error.InvalidBody => .bad_request,
+            else => return err,
         };
+        req.head.expect = null;
+        try respondText(&req, status, false);
+        if (site.debug) logRequest(io, site.color, peer, method, target, version, status);
+        return false;
+    };
 
-        const method = req.head.method;
-        const version = req.head.version;
-        const target = if (site.debug) try arena.dupe(u8, req.head.target) else "";
-
-        const request = http.Request.read(io, arena, &req) catch |err| {
-            try io.checkCancel();
-            const status: std.http.Status = switch (err) {
-                error.StreamTooLong => .payload_too_large,
-                error.HttpExpectationFailed => .expectation_failed,
-                error.BodyTimeout => .request_timeout,
-                error.InvalidBody, error.ReadFailed => .bad_request,
-                else => return err,
-            };
-            // The unread body belongs to this connection. Send a final response and close it.
-            req.head.expect = null;
-            try respondText(&req, status, false);
-            if (site.debug) logRequest(io, site.color, peer, method, target, version, status);
-            return;
-        };
-
-        const result = try dispatch(io, arena, site, worker, &req, request);
-        if (site.debug) logRequest(io, site.color, peer, method, target, version, result.status);
-        if (result.close) return;
-        if (!req.head.keep_alive or server.reader.state != .ready) return;
-    }
+    const result = try dispatch(io, arena, site, lua_sites, &req, request);
+    if (site.debug) logRequest(io, site.color, peer, method, target, version, result.status);
+    return !result.close and req.head.keep_alive and req.server.reader.state == .ready;
 }
 
 fn formatHost(buf: []u8, peer: net.IpAddress) []const u8 {
@@ -578,7 +625,7 @@ fn dispatch(
     io: Io,
     arena: Allocator,
     site: *Site,
-    worker: *WorkerSite,
+    lua_sites: *LuaPool,
     req: *std.http.Server.Request,
     request: http.Request,
 ) !DispatchResult {
@@ -596,6 +643,9 @@ fn dispatch(
         return .{ .status = .method_not_allowed };
     }
 
+    const worker = try lua_sites.lease(io, site);
+    var leased = true;
+    defer if (leased) lua_sites.release(io, worker);
     try worker.refresh(site);
     const lua = &worker.active.lua;
     var params: router.Params = .empty;
@@ -621,12 +671,30 @@ fn dispatch(
         },
     };
 
+    const fields = request.decodeFields(arena) catch |err| switch (err) {
+        error.InvalidEncoding, error.InvalidSignals => {
+            try respondText(req, .bad_request, true);
+            return .{ .status = .bad_request };
+        },
+        else => return err,
+    };
+
+    if (handler == .static_dir) {
+        const directory = try arena.dupe(u8, handler.static_dir);
+        // Route parameter keys belong to the VM's router. Keep just the value
+        // from the request arena before returning the VM to the pool.
+        const relative = params.get("path").?;
+        lua_sites.release(io, worker);
+        leased = false;
+        return .{ .status = try static_files.respond(io, arena, site.path, directory, relative, req, request) };
+    }
+
     const stack = lua.getTop();
     defer lua.pop(lua.getTop() - stack);
     const traceback = pushTraceback(lua, worker.active.ctx.traceback);
-    _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(handler));
-    request.pushLua(arena, lua, params) catch |err| switch (err) {
-        error.InvalidEncoding, error.InvalidSignals => {
+    _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(handler.lua));
+    request.pushLua(lua, params, fields) catch |err| switch (err) {
+        error.InvalidSignals => {
             try respondText(req, .bad_request, true);
             return .{ .status = .bad_request };
         },
@@ -805,6 +873,16 @@ const LuaContext = struct {
     debug: bool = false,
     traceback: ?zlua.Idx = null,
     db_ctx: db.Context,
+    templates: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    fn freeTemplates(self: *LuaContext) void {
+        var templates = self.templates.iterator();
+        while (templates.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.*);
+        }
+        self.templates.deinit(self.gpa);
+    }
 };
 
 fn pushTraceback(lua: *const zlua.State, reference: ?zlua.Idx) zlua.Idx {
@@ -893,7 +971,10 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     db.pushModule(&lua, &ctx.db_ctx);
     lua.setField(twig, "db");
 
-    http.pushJsonNull(&lua);
+    json.pushModule(&lua, &ctx.gpa);
+    lua.setField(twig, "json");
+
+    json.pushNull(&lua);
     lua.setField(twig, "json_null");
 
     _ = lua.getGlobal("bhp");
@@ -956,7 +1037,8 @@ fn twigRegisterRoute(
         return error.UnknownMethod;
     };
 
-    if (try ctx.router.addRoute(ctx.gpa, path, handler, method)) |previous| lua.unref(zlua.REGISTRYINDEX, previous);
+    if (try ctx.router.addRoute(ctx.gpa, path, .{ .lua = handler }, method)) |previous|
+        releaseRoute(ctx.gpa, lua, previous);
 }
 
 // Register a directory as a wildcard GET route. For example,
@@ -978,70 +1060,24 @@ fn twig_static(s: ?*zlua.LuaState) callconv(.c) c_int {
     }) catch |err| {
         lua.Lerror("failed to allocate static route: %s", .{@errorName(err).ptr});
     };
-    lua.pushLightUserdata(ctx);
-    _ = lua.pushLString(directory);
-    lua.pushCClosure(twig_serve_static, 2);
-    const handler = lua.ref(zlua.REGISTRYINDEX);
-    const registered = ctx.router.addRoute(ctx.gpa, route, handler, .GET);
+    const registered = registerStatic(ctx, &lua, route, directory);
     ctx.gpa.free(route);
-    const previous = registered catch |err| {
-        lua.unref(zlua.REGISTRYINDEX, handler);
-        lua.Lerror("failed to register static route: %s", .{@errorName(err).ptr});
-    };
-    if (previous) |ref| lua.unref(zlua.REGISTRYINDEX, ref);
+    registered catch |err| lua.Lerror("failed to register static route: %s", .{@errorName(err).ptr});
     return 0;
 }
 
-fn twig_serve_static(s: ?*zlua.LuaState) callconv(.c) c_int {
-    const lua: zlua.State = .{ .inner = s.? };
-    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch @panic("invalid twig context");
-    const directory = lua.toLString(lua.upvalueIndex(2));
-
-    _ = lua.getField(1, "params");
-    _ = lua.getField(-1, "path");
-
-    const relative = lua.toLString(-1);
-
-    lua.pop(2);
-    var parts = std.mem.tokenizeScalar(u8, relative, '/');
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or
-            std.mem.indexOfAny(u8, part, "\\\x00") != null)
-        {
-            return pushStaticError(&lua, .not_found);
-        }
-    }
-
-    const file_path = std.fs.path.join(ctx.gpa, &.{ ctx.site_path, directory, relative }) catch {
-        return pushStaticError(&lua, .internal_server_error);
-    };
-    defer ctx.gpa.free(file_path);
-
-    const content = Io.Dir.cwd().readFileAlloc(ctx.io, file_path, ctx.gpa, .limited(16 * 1024 * 1024)) catch |err| {
-        switch (err) {
-            error.FileNotFound, error.NotDir, error.IsDir => return pushStaticError(&lua, .not_found),
-            error.Canceled => ctx.io.recancel(),
-            else => log.err("Failed to read static file '{s}': {t}", .{ file_path, err }),
-        }
-        return pushStaticError(&lua, .internal_server_error);
-    };
-    defer ctx.gpa.free(content);
-    _ = lua.pushLString(content);
-    return 1;
+fn registerStatic(ctx: *LuaContext, lua: *const zlua.State, route: []const u8, directory: []const u8) !void {
+    const owned = try ctx.gpa.dupe(u8, directory);
+    errdefer ctx.gpa.free(owned);
+    if (try ctx.router.addRoute(ctx.gpa, route, .{ .static_dir = owned }, .GET)) |previous|
+        releaseRoute(ctx.gpa, lua, previous);
 }
 
-fn pushStaticError(lua: *const zlua.State, status: std.http.Status) c_int {
-    lua.createTable(0, 3);
-    const response = lua.getTop();
-    lua.pushInteger(@backingInt(status));
-    lua.setField(response, "status");
-    _ = lua.pushLString(status.phrase().?);
-    lua.setField(response, "body");
-    lua.createTable(0, 1);
-    _ = lua.pushLString("text/plain; charset=utf-8");
-    lua.setField(-2, "Content-Type");
-    lua.setField(response, "headers");
-    return 1;
+fn releaseRoute(gpa: Allocator, lua: *const zlua.State, handler: Router.RouteHandler) void {
+    switch (handler) {
+        .lua => |ref| lua.unref(zlua.REGISTRYINDEX, ref),
+        .static_dir => handler.deinit(gpa),
+    }
 }
 
 // Render one LSX file from the site's source directory. The file is compiled
@@ -1060,7 +1096,35 @@ fn twig_render_lsx(s: ?*zlua.LuaState) callconv(.c) c_int {
     return 1;
 }
 
-fn renderLsx(lua: *const zlua.State, ctx: *const LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
+fn renderLsx(lua: *const zlua.State, ctx: *LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
+    const traceback = pushTraceback(lua, ctx.traceback);
+    if (ctx.templates.get(relative)) |bytecode| {
+        lua.loadBuffer(bytecode, relative) catch return error.RenderFailed;
+    } else {
+        try loadTemplate(lua, ctx, relative);
+        if (ctx.templates.count() < 256) cacheTemplate(lua, ctx, relative) catch {};
+    }
+    lua.pushValue(2);
+    lua.pcall(1, 1, traceback) catch return error.RenderFailed;
+    const node = lua.getTop();
+
+    _ = lua.getGlobal("bhp");
+    _ = lua.getField(-1, "render");
+    lua.pushValue(node);
+    lua.pcall(1, 1, traceback) catch return error.RenderFailed;
+}
+
+fn cacheTemplate(lua: *const zlua.State, ctx: *LuaContext, path: []const u8) !void {
+    const owned = try ctx.gpa.dupe(u8, path);
+    errdefer ctx.gpa.free(owned);
+    var bytecode: Io.Writer.Allocating = .init(ctx.gpa);
+    defer bytecode.deinit();
+    try lua.dump(&bytecode.writer, false);
+    try ctx.templates.ensureUnusedCapacity(ctx.gpa, 1);
+    ctx.templates.putAssumeCapacityNoClobber(owned, try bytecode.toOwnedSlice());
+}
+
+fn loadTemplate(lua: *const zlua.State, ctx: *const LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
     var arena_impl: std.heap.ArenaAllocator = .init(ctx.gpa);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
@@ -1098,17 +1162,7 @@ fn renderLsx(lua: *const zlua.State, ctx: *const LuaContext, relative: [:0]const
         return error.RenderFailed;
     };
 
-    const traceback = pushTraceback(lua, ctx.traceback);
     lua.loadBuffer(generated, chunk_name) catch return error.RenderFailed;
-
-    lua.pushValue(2);
-    lua.pcall(1, 1, traceback) catch return error.RenderFailed;
-    const node = lua.getTop();
-
-    _ = lua.getGlobal("bhp");
-    _ = lua.getField(-1, "render");
-    lua.pushValue(node);
-    lua.pcall(1, 1, traceback) catch return error.RenderFailed;
 }
 
 const not_found =

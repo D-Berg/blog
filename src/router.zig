@@ -22,22 +22,22 @@ pub const Router = struct {
         children: std.ArrayListUnmanaged(NodeId) = .empty,
     };
 
-    const NodeId = enum(u32) {
-        root = 0,
-        _,
-        fn increase(self: NodeId) NodeId {
-            var n: u32 = @backingInt(self);
-            n += 1;
-            return @fromBackingInt(@intCast(n));
-        }
-    };
+    const NodeId = u32;
+    const root: NodeId = 0;
+    const max_depth = 128;
 
     pub const empty = Self{};
 
-    nodes: std.AutoArrayHashMapUnmanaged(NodeId, Node) = .empty,
-    node_idx: NodeId = .root,
+    nodes: std.ArrayListUnmanaged(Node) = .empty,
 
-    pub const RouteHandler = zlua.Idx;
+    pub const RouteHandler = union(enum) {
+        lua: zlua.Idx,
+        static_dir: []const u8,
+
+        pub fn deinit(handler: RouteHandler, gpa: Allocator) void {
+            if (handler == .static_dir) gpa.free(handler.static_dir);
+        }
+    };
 
     const Route = struct {
         pattern: []const u8,
@@ -51,10 +51,13 @@ pub const Router = struct {
     };
 
     pub fn deinit(self: *Self, gpa: Allocator) void {
-        for (self.nodes.values()) |*node| {
+        for (self.nodes.items) |*node| {
             node.children.deinit(gpa);
             for (node.routes.values) |slot| {
-                if (slot) |route| gpa.free(route.pattern);
+                if (slot) |route| {
+                    gpa.free(route.pattern);
+                    route.handler.deinit(gpa);
+                }
             }
             if (node.segment.len != 0) gpa.free(node.segment);
         }
@@ -66,16 +69,20 @@ pub const Router = struct {
 
         // Validate the pattern before creating any nodes.
         var parts = std.mem.tokenizeScalar(u8, path, '/');
-        while (parts.next()) |part| switch (part[0]) {
-            ':' => if (part.len == 1) return error.InvalidRoutePath,
-            '*' => if (part.len == 1 or parts.next() != null) return error.InvalidRoutePath,
-            else => {},
-        };
+        var depth: usize = 0;
+        while (parts.next()) |part| {
+            depth += 1;
+            if (depth > max_depth) return error.InvalidRoutePath;
+            switch (part[0]) {
+                ':' => if (part.len == 1) return error.InvalidRoutePath,
+                '*' => if (part.len == 1 or parts.next() != null) return error.InvalidRoutePath,
+                else => {},
+            }
+        }
 
-        const root = try self.nodes.getOrPut(gpa, .root);
-        if (!root.found_existing) root.value_ptr.* = .{ .kind = .static, .segment = "" };
+        if (self.nodes.items.len == 0) try self.nodes.append(gpa, .{ .kind = .static, .segment = "" });
 
-        var node: NodeId = .root;
+        var node = root;
         parts = std.mem.tokenizeScalar(u8, path, '/');
         while (parts.next()) |part| {
             const kind: Node.Kind = switch (part[0]) {
@@ -90,16 +97,16 @@ pub const Router = struct {
                 continue;
             }
 
-            self.node_idx = self.node_idx.increase();
-            try self.nodes.getPtr(node).?.children.ensureUnusedCapacity(gpa, 1);
+            const child = std.math.cast(NodeId, self.nodes.items.len) orelse return error.TooManyRouteNodes;
+            try self.nodes.items[node].children.ensureUnusedCapacity(gpa, 1);
             try self.nodes.ensureUnusedCapacity(gpa, 1);
             const child_segment = if (segment.len == 0) "" else try gpa.dupe(u8, segment);
-            self.nodes.putAssumeCapacity(self.node_idx, .{ .segment = child_segment, .kind = kind });
-            self.nodes.getPtr(node).?.children.appendAssumeCapacity(self.node_idx);
-            node = self.node_idx;
+            self.nodes.appendAssumeCapacity(.{ .segment = child_segment, .kind = kind });
+            self.nodes.items[node].children.appendAssumeCapacity(child);
+            node = child;
         }
 
-        const slot = self.nodes.getPtr(node).?.routes.getPtr(method);
+        const slot = self.nodes.items[node].routes.getPtr(method);
         const previous = slot.*;
         slot.* = .{ .pattern = try gpa.dupe(u8, path), .handler = handler };
         if (previous) |route| {
@@ -110,8 +117,8 @@ pub const Router = struct {
     }
 
     fn findChild(self: *const Self, node: NodeId, kind: Node.Kind, segment: []const u8) ?NodeId {
-        for (self.nodes.get(node).?.children.items) |child_id| {
-            const child = self.nodes.get(child_id).?;
+        for (self.nodes.items[node].children.items) |child_id| {
+            const child = &self.nodes.items[child_id];
             if (child.kind == kind and std.mem.eql(u8, child.segment, segment)) return child_id;
         }
         return null;
@@ -129,16 +136,16 @@ pub const Router = struct {
             if (self.findChild(node, .wildcard, "")) |child| return self.matchPath(child, "");
             return null;
         }
-        for (self.nodes.get(node).?.routes.values) |slot| {
+        for (self.nodes.items[node].routes.values) |slot| {
             if (slot != null) return node;
         }
         return null;
     }
 
     pub fn findHandler(self: *const Self, allocator: Allocator, path: []const u8, method: Method, params: *Params) !Match {
-        if (self.nodes.count() == 0) return .not_found;
-        const node_id = self.matchPath(.root, path) orelse return .not_found;
-        const routes = &self.nodes.getPtr(node_id).?.routes;
+        if (self.nodes.items.len == 0) return .not_found;
+        const node_id = self.matchPath(root, path) orelse return .not_found;
+        const routes = &self.nodes.items[node_id].routes;
         const selected = routes.get(method) orelse if (method == .HEAD) routes.get(.GET) else null;
         if (selected) |route| {
             var pattern = std.mem.tokenizeScalar(u8, route.pattern, '/');
@@ -181,14 +188,14 @@ test "route segments outlive the route path" {
     defer router.deinit(std.testing.allocator);
 
     var route = [_]u8{ '/', '*', 'p', 'a', 't', 'h' };
-    _ = try router.addRoute(std.testing.allocator, &route, 1, .GET);
+    _ = try router.addRoute(std.testing.allocator, &route, .{ .lua = 1 }, .GET);
     @memset(&route, 'x');
 
     var params: Params = .empty;
     defer params.deinit(std.testing.allocator);
 
     const handler = try router.findHandler(std.testing.allocator, "/style.css", .GET, &params);
-    try std.testing.expectEqual(@as(Router.RouteHandler, 1), handler.handler);
+    try std.testing.expectEqual(@as(zlua.Idx, 1), handler.handler.lua);
     try std.testing.expectEqualStrings("style.css", params.get("path").?);
 }
 
@@ -196,16 +203,16 @@ test "route specificity, method fallback, and selected parameter names" {
     const allocator = std.testing.allocator;
     var router: Router = .empty;
     defer router.deinit(allocator);
-    _ = try router.addRoute(allocator, "/*rest", 1, .GET);
-    _ = try router.addRoute(allocator, "/items/:name", 2, .GET);
-    _ = try router.addRoute(allocator, "/items/fixed", 3, .GET);
-    _ = try router.addRoute(allocator, "/items/:id/info", 4, .GET);
-    _ = try router.addRoute(allocator, "/items/:slug", 5, .POST);
+    _ = try router.addRoute(allocator, "/*rest", .{ .lua = 1 }, .GET);
+    _ = try router.addRoute(allocator, "/items/:name", .{ .lua = 2 }, .GET);
+    _ = try router.addRoute(allocator, "/items/fixed", .{ .lua = 3 }, .GET);
+    _ = try router.addRoute(allocator, "/items/:id/info", .{ .lua = 4 }, .GET);
+    _ = try router.addRoute(allocator, "/items/:slug", .{ .lua = 5 }, .POST);
 
     var params: Params = .empty;
     defer params.deinit(allocator);
     const literal = try router.findHandler(allocator, "/items/fixed", .HEAD, &params);
-    try std.testing.expectEqual(@as(Router.RouteHandler, 3), literal.handler);
+    try std.testing.expectEqual(@as(zlua.Idx, 3), literal.handler.lua);
     try std.testing.expectEqual(@as(usize, 0), params.count());
 
     const mismatch = try router.findHandler(allocator, "/items/fixed", .POST, &params);
@@ -214,12 +221,12 @@ test "route specificity, method fallback, and selected parameter names" {
     try std.testing.expect(!mismatch.method_not_allowed.contains(.POST));
 
     const nested = try router.findHandler(allocator, "/items/fixed/info", .GET, &params);
-    try std.testing.expectEqual(@as(Router.RouteHandler, 4), nested.handler);
+    try std.testing.expectEqual(@as(zlua.Idx, 4), nested.handler.lua);
     try std.testing.expectEqualStrings("fixed", params.get("id").?);
     params.clearRetainingCapacity();
 
     const post = try router.findHandler(allocator, "/items/stone", .POST, &params);
-    try std.testing.expectEqual(@as(Router.RouteHandler, 5), post.handler);
+    try std.testing.expectEqual(@as(zlua.Idx, 5), post.handler.lua);
     try std.testing.expectEqualStrings("stone", params.get("slug").?);
     try std.testing.expect(params.get("name") == null);
 }

@@ -15,13 +15,14 @@ M.pages = {
                 blocks = {
                     {
                         kind = "p",
-                        text = "A Twig site is a directory containing a `main.lua` file. When the server starts, each worker loads `main.lua` in its own Lua 5.5 state, registers routes on the `twig` module, and serves HTTP traffic directly from the compiled binary.",
+                        text = "A Twig site is a directory containing a `main.lua` file. Twig runs `main.lua` once before listening and again when it adds a Lua 5.5 state to handle concurrent requests.",
                     },
                     {
                         kind = "list",
                         items = {
                             "Trie-based URL routing with literal segments, `:param` captures, `*wildcard` paths, and `HEAD` fallback.",
                             "Typed request tables with decoded query parameters, URL-encoded form fields, headers, and raw bodies.",
+                            "JSON encoding, decoding, and HTTP responses through `twig.json`.",
                             "LSX templates that embed HTML tags inside Lua expressions with automatic text and attribute escaping.",
                             "Static directory serving via `twig.static`, plus preloaded `etlua` if you prefer ERB-style templates.",
                             "Bundled Datastar v1.0.5 client delivery, signal decoding, and Server-Sent Events streaming.",
@@ -36,7 +37,7 @@ M.pages = {
                 blocks = {
                     {
                         kind = "p",
-                        text = "A working site needs only `main.lua`. Create a directory, add the file below, and pass the directory path to the server.",
+                        text = "Save these two files in a site directory, then run Twig with that directory's path.",
                     },
                     {
                         kind = "code",
@@ -63,8 +64,31 @@ end)]],
                     },
                     {
                         kind = "code",
+                        lang = "lsx",
+                        label = "templates/index.lsx",
+                        code = [[local props = ...
+local items = {}
+for _, item in ipairs(props.items) do
+    items[#items + 1] = <li>{item}</li>
+end
+
+return <><!DOCTYPE html>
+<html lang="en">
+    <head><title>{props.title}</title></head>
+    <body>
+        <h1>{props.title}</h1>
+        <ul>{items}</ul>
+    </body>
+</html>
+</>]],
+                    },
+                    {
+                        kind = "code",
                         lang = "sh",
-                        code = [[zig build run -- --watch path/to/site]],
+                        code = [[zig build run -- --watch path/to/site
+# In another terminal
+curl -i http://127.0.0.1:8000/
+curl -i http://127.0.0.1:8000/items/first]],
                     },
                 },
             },
@@ -96,6 +120,11 @@ end)]],
                                 desc = "Request table fields, body limits, response tables, headers, and Content-Type detection.",
                             },
                             {
+                                title = "JSON",
+                                href = "/json",
+                                desc = "Send JSON responses, validate request bodies, and round-trip Lua values.",
+                            },
+                            {
                                 title = "LSX templates",
                                 href = "/templates",
                                 desc = "Template syntax, props, fragments, components, escaping rules, `twig.raw`, and `etlua`.",
@@ -103,7 +132,7 @@ end)]],
                             {
                                 title = "Static files",
                                 href = "/static-files",
-                                desc = "Serving directories with `twig.static`, path validation, and size limits.",
+                                desc = "Serving directories with `twig.static`, path validation, and conditional requests.",
                             },
                             {
                                 title = "Datastar and streaming",
@@ -262,6 +291,7 @@ return <><!DOCTYPE html>
                             { "`examples/interline`", "`http://127.0.0.1:6972`", "Datastar signals, fragment updates, and SSE streaming" },
                             { "`examples/flask_routing`", "`http://127.0.0.1:6973`", "URL parameters, GET/POST on one path, and Lua error tracebacks" },
                             { "`examples/flask_templates`", "`http://127.0.0.1:6974`", "LSX templates, static CSS, and missing-template errors" },
+                            { "`examples/json-api`", "`http://127.0.0.1:6976`", "JSON responses, request decoding, and field validation" },
                             { "`examples/etlua_templating`", "`http://127.0.0.1:8000`", "Rendering with the preloaded `etlua` module" },
                         },
                     },
@@ -359,16 +389,16 @@ zig build run -- [--watch] [--debug] [--types] [--version] [site-directory]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Twig spawns `4 * cpu_count` concurrent HTTP workers. At startup, `main.lua` is compiled and validated once, then each worker executes it in its own isolated Lua 5.5 state.",
+                        text = "Twig compiles `main.lua` and executes it in one Lua 5.5 state before listening. The pool grows up to `4 * cpu_count` states when concurrent requests need them. Each new state runs `main.lua` to register its routes. If initialization fails, requests wait for an existing state.",
                     },
                     {
                         kind = "note",
-                        title = "Per-worker state",
-                        text = "Lua tables and module-level variables are isolated per worker and reset on `--watch` reloads. Do not rely on in-memory Lua globals for state that must be shared across concurrent requests.",
+                        title = "Per-state data",
+                        text = "Lua tables and module-level variables belong to their Lua state and reset on `--watch` reloads. Use shared storage for data that concurrent requests must see.",
                     },
                     {
                         kind = "p",
-                        text = "Keep-alive connections wait up to 5 seconds for the next request head before closing. Graceful shutdown responds to `SIGINT` and `SIGTERM`; sending a second signal exits immediately.",
+                        text = "Unix parks idle keep-alive connections for up to five seconds. Windows uses a one-second keep-alive idle timeout. On Unix, `SIGINT` or `SIGTERM` stops accepting connections and gives in-flight requests up to ten seconds to finish.",
                     },
                 },
             },
@@ -602,7 +632,131 @@ end)]],
                     },
                     {
                         kind = "p",
-                        text = "Set `Content-Type` explicitly when returning HTML fragments without a `<!DOCTYPE html>` prefix, JSON, or plain text.",
+                        text = "Set `Content-Type` explicitly for HTML fragments without a `<!DOCTYPE html>` prefix and for plain text. Return `twig.json(value, status)` for an `application/json` response.",
+                    },
+                },
+            },
+        },
+    },
+
+    {
+        slug = "json",
+        path = "/json",
+        group = "Core",
+        title = "JSON",
+        summary = "Return JSON responses, decode request bodies, and round-trip arrays and explicit nulls.",
+        sections = {
+            {
+                id = "responses",
+                title = "Return a JSON response",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Return `twig.json(value, status)` from a route. It creates a response table with `Content-Type: application/json` and a default status of `200`. You can add headers to that table before returning it.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "main.lua",
+                        code = [[local twig = require("twig")
+
+twig.get("/items/:id", function(request)
+    local reply = twig.json({
+        id = request.params.id,
+        tags = twig.json.array(),
+        note = twig.json.null,
+    })
+    reply.headers["Cache-Control"] = "no-store"
+    return reply
+end)]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "json",
+                        label = "GET /items/ada",
+                        code = [[{"id":"ada","tags":[],"note":null}]],
+                    },
+                },
+            },
+            {
+                id = "requests",
+                title = "Decode and validate a request",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Decode `request.body` with `twig.json.decode`. It returns the decoded value on success or `nil, message` for invalid input. Check the message to distinguish a parse failure from a valid JSON `false`. A successful JSON `null` returns the null sentinel.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        label = "examples/json-api/main.lua (excerpt)",
+                        code = [[local twig = require("twig")
+
+twig.post("/items/preview", function(request)
+    local content_type = request.headers["content-type"] or ""
+    if content_type:lower():match("^%s*([^;%s]+)") ~= "application/json" then
+        return twig.json({ error = "Expected application/json" }, 415)
+    end
+
+    local item, err = twig.json.decode(request.body)
+    if err then
+        return twig.json({ error = "Malformed JSON" }, 400)
+    end
+    if type(item) ~= "table" or type(item.name) ~= "string" or not item.name:find("%S") then
+        return twig.json({ error = "Name is required" }, 422)
+    end
+
+    return twig.json({ name = item.name })
+end)]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        label = "Run the demo in one terminal",
+                        code = [[zig build run -- examples/json-api]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        label = "Try successful and invalid requests",
+                        code = [[curl -i http://127.0.0.1:6976/items/ada
+
+curl -i http://127.0.0.1:6976/items/preview \
+  -H 'Content-Type: application/json' -d '{"name":"Ada"}'
+
+curl -i http://127.0.0.1:6976/items/preview \
+  -H 'Content-Type: application/json' -d '{}'
+
+curl -i http://127.0.0.1:6976/items/preview \
+  -H 'Content-Type: application/json' -d '{"name":']],
+                    },
+                },
+            },
+            {
+                id = "values",
+                title = "Encode and round-trip Lua values",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "`twig.json.encode(value)` returns a JSON string. Tables with string keys encode as objects, dense integer keys starting at 1 encode as arrays, and plain empty tables encode as objects. Decoded arrays preserve their array identity when re-encoded, including empty arrays.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lua",
+                        code = [=[local json = require("twig").json
+
+assert(json.encode({}) == "{}")
+assert(json.encode(json.array()) == "[]")
+assert(json.encode({ "one", json.null }) == '["one",null]')
+
+local values = assert(json.decode('{"tags":[],"note":null}'))
+assert(values.note == json.null)
+assert(values.missing == nil)
+assert(json.encode(values.tags) == "[]")]=],
+                    },
+                    {
+                        kind = "p",
+                        text = "Encoding raises a Lua error for sparse arrays, mixed keys, table cycles, unsupported values, invalid UTF-8, and non-finite numbers. Encoding and decoding accept at most 32 value levels. When a JSON object repeats a key, decoding keeps the last value.",
                     },
                 },
             },
@@ -820,16 +974,24 @@ twig.static("/", "public")]],
             },
             {
                 id = "safety-and-limits",
-                title = "Path safety, size limits, and MIME types",
+                title = "Path safety, caching, and MIME types",
                 blocks = {
                     {
                         kind = "list",
                         items = {
                             "Path traversal segments (`.` and `..`), backslashes (`\\`), and NUL bytes are rejected with `404 Not Found`.",
                             "Missing files and directory paths return `404 Not Found` (`text/plain; charset=utf-8`).",
-                            "Static files are read up to a maximum of 16 MiB.",
+                            "Twig streams regular files, rejects paths through symlinks inside the static directory, and sends an `ETag` with each file.",
                             "Response `Content-Type` is inferred from the file extension using Twig's extension map (`.css`, `.js`, `.html`, `.svg`, `.jpg`/`.jpeg`, `.xml`, `.lsx`) with fallback sniffing.",
                         },
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        label = "Check an asset from the simple demo",
+                        code = [[url=http://127.0.0.1:6969/style.css
+etag=$(curl -fsSI "$url" | awk 'tolower($1) == "etag:" { sub(/\r$/, "", $2); print $2 }')
+curl -i "$url" -H "If-None-Match: $etag"]],
                     },
                 },
             },
@@ -982,7 +1144,7 @@ local pg = twig.db.open("postgres://user:password@127.0.0.1:5432/mydb")]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Because Twig runs `4 * cpu_count` isolated HTTP workers — each executing `main.lua` in its own Lua 5.5 state — where you call `twig.db.open()` affects connection count, shared state, and failure recovery.",
+                        text = "Each Lua state executes `main.lua` independently. Opening a database at the top level creates one connection per initialized state, up to `4 * cpu_count` connections.",
                     },
                     {
                         kind = "table",
@@ -990,7 +1152,7 @@ local pg = twig.db.open("postgres://user:password@127.0.0.1:5432/mydb")]],
                         rows = {
                             { "Top-level `main.lua` with file-backed SQLite", "Safe (recommended)", "Each worker opens its own handle to the same database file with WAL mode and a 5-second busy timeout. Run idempotent schema setup (`CREATE TABLE IF NOT EXISTS ...`) once at top level." },
                             { "Inside a route handler with `local db <close> = twig.db.open(...)`", "Safe", "Closes deterministically when the handler returns or errors. Recommended for PostgreSQL when you want to avoid keeping up to `4 * cpu_count` persistent connections open, or to recover cleanly across database restarts." },
-                            { "Top-level `main.lua` with PostgreSQL", "Use with care", "Opens up to `4 * cpu_count` persistent TCP connections (one per active worker). Ensure PostgreSQL `max_connections` (or a pooler such as PgBouncer) allows this, and note that a dropped top-level connection is not auto-reconnected." },
+                            { "Top-level `main.lua` with PostgreSQL", "Use with care", "Opens up to `4 * cpu_count` persistent TCP connections (one per initialized Lua state). Ensure PostgreSQL `max_connections` (or a pooler such as PgBouncer) allows this, and note that a dropped top-level connection is not auto-reconnected." },
                             { "Top-level `main.lua` with SQLite `:memory:`", "Unsafe for shared state", "Each worker gets its own separate in-memory database. Writes on one worker are invisible to other workers, and `--watch` reloads wipe all `:memory:` databases. Use `:memory:` only for isolated per-request scratch queries or tests." },
                             { "Inside a route handler without `<close>` or `db:close()`", "Unsafe under load", "Leaves handles open until Lua garbage collection runs, which can exhaust file descriptors or PostgreSQL `max_connections` under concurrency." },
                             { "Inside an `.lsx` template", "Avoid", "Keep database opens and queries in `main.lua` or Lua modules and pass prepared data in `props` to `twig.render()`, so templates stay pure and DB errors fail before rendering." },
@@ -1201,7 +1363,8 @@ journalctl --user -u twig.service -f]],
                         details = {
                             "`prefix`: URL prefix such as `\"/assets\"` or `\"/\"`.",
                             "`directory`: site-relative directory path such as `\"static\"`.",
-                            "Rejects `.`, `..`, `\\`, and NUL bytes; reads up to 16 MiB per file.",
+                            "Streams regular files and returns `304 Not Modified` for a matching `If-None-Match`.",
+                            "Rejects traversal components, backslashes, NUL bytes, and symlinks inside the static directory.",
                         },
                     },
                     {
@@ -1278,8 +1441,32 @@ journalctl --user -u twig.service -f]],
                     },
                     {
                         kind = "api",
-                        signature = "twig.json_null",
-                        summary = "Lightuserdata sentinel representing JSON `null` inside decoded Datastar signals.",
+                        signature = "twig.json(value, status?)",
+                        summary = "Return an application/json response table. The status defaults to 200.",
+                        details = { "Set additional headers on the returned table before returning it from a route." },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.json.encode(value)",
+                        summary = "Encode a Lua value as JSON text, or raise a Lua error for invalid values.",
+                        details = { "Use `twig.json.null` for explicit null and `twig.json.array()` for an empty array." },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.json.decode(source)",
+                        summary = "Decode JSON text into a Lua value. Invalid JSON returns nil and an error message.",
+                        details = { "Explicit JSON null returns `twig.json.null`." },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.json.array(values?)",
+                        summary = "Mark a table as a JSON array, or create an empty array when called without arguments.",
+                        details = { "When encoding, the table must have dense integer keys starting at 1." },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.json.null / twig.json_null",
+                        summary = "Lightuserdata sentinel representing JSON `null` in decoded JSON and Datastar signals.",
                         details = {
                             "Compare with `value == twig.json_null` to distinguish explicit `null` from absent keys (`nil`).",
                         },

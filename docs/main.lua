@@ -4,7 +4,7 @@ local site_dir = debug.getinfo(1, "S").source:match("^@(.*/)") or ""
 local content = assert(loadfile(site_dir .. "content.lua"))()
 local highlight = assert(loadfile(site_dir .. "highlight.lua"))()
 
-for _, page in ipairs(content.pages) do
+local function highlight_page(page)
     for _, section in ipairs(page.sections) do
         for _, block in ipairs(section.blocks) do
             if block.kind == "code" then
@@ -33,8 +33,14 @@ local function render_page(page)
 end
 
 for _, page in ipairs(content.pages) do
+    local html
     twig.get(page.path, function()
-        return render_page(page)
+        -- Documentation pages depend only on this Lua state's site revision.
+        if not html then
+            highlight_page(page)
+            html = render_page(page)
+        end
+        return html
     end)
 end
 

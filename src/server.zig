@@ -426,6 +426,15 @@ fn luaErrorMessage(lua: *const zlua.State) []const u8 {
 }
 
 const LuaSite = struct {
+    // Each VM is used by one lease at a time. Pool its small allocations
+    // locally so the backing GPA only tracks the VM's larger allocations.
+    const VmAllocator = std.heap.DebugAllocator(.{
+        .stack_trace_frames = 0,
+        .thread_safe = false,
+        .backing_allocator_zeroes = false,
+    });
+
+    vm_gpa: VmAllocator,
     lua: zlua.State,
     router: Router = .empty,
     ctx: LuaContext,
@@ -434,7 +443,8 @@ const LuaSite = struct {
         const self = try gpa.create(LuaSite);
         errdefer gpa.destroy(self);
         self.* = .{
-            .lua = .{ .gpa = gpa },
+            .vm_gpa = .init,
+            .lua = .{},
             .ctx = .{
                 .gpa = gpa,
                 .io = io,
@@ -445,7 +455,10 @@ const LuaSite = struct {
             },
         };
 
+        self.vm_gpa.backing_allocator = gpa;
+        errdefer _ = self.vm_gpa.deinit();
         const lua = &self.lua;
+        lua.gpa = self.vm_gpa.allocator();
         try lua.new(0);
         errdefer {
             lua.close();
@@ -506,6 +519,7 @@ const LuaSite = struct {
     fn destroy(self: *LuaSite) void {
         const gpa = self.ctx.gpa;
         self.lua.close();
+        _ = self.vm_gpa.deinit();
         self.router.deinit(gpa);
         self.ctx.freeTemplates();
         gpa.destroy(self);

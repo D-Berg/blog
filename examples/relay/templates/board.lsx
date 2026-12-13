@@ -1,0 +1,94 @@
+local props = ...
+local twig = require("twig")
+local view = props.view
+local names = { open = "Open", acknowledged = "Acknowledged", resolved = "Resolved" }
+local severities = { critical = "Critical", warning = "Warning", info = "Info" }
+local transitions = {
+    open = { action = "acknowledge", label = "Acknowledge" },
+    acknowledged = { action = "resolve", label = "Resolve incident" },
+    resolved = { action = "reopen", label = "Reopen incident" },
+}
+
+local function severity(item)
+    return <span class={ "severity " .. item.severity }><i aria-hidden="true"></i>{ severities[item.severity] }</span>
+end
+
+local function incident_href(id)
+    return twig.url_for("desk", nil, { q = view.q, state = view.state, severity = view.severity, incident = id })
+end
+
+local function incident_row(item)
+    local current = props.selected and props.selected.id == item.id
+    local select = "if (!$_saving) { $incident = " .. item.id
+        .. "; document.getElementById('incident-filters').requestSubmit(); "
+        .. "if (matchMedia('(max-width: 575px)').matches) document.getElementById('incident-detail').scrollIntoView() }"
+    return <li id={ "incident-" .. item.id }>
+        <a class={ current and "incident current" or "incident" } href={ incident_href(item.id) }
+            aria-current={ current and "true" or nil } data-on:click__prevent={ select }>
+            <div class="incident-meta">
+                { severity(item) }
+                <span class="time">{ item.created_at }</span>
+            </div>
+            <strong>{ item.title }</strong>
+            <div class="incident-meta">
+                <span>{ item.service }</span>
+                <span class={ "state " .. item.status }>{ names[item.status] }</span>
+            </div>
+        </a>
+    </li>
+end
+
+local function detail(item)
+    if not item then
+        return <div class="empty"><h3>No incident selected</h3><p>Choose an incident from the queue to see its details.</p></div>
+    end
+    local transition = transitions[item.status]
+    local path = ("/incidents/%d/%s"):format(item.id, transition.action)
+    local submit = "document.getElementById('incident-filters').boardRequest?.abort(); $incident = " .. item.id
+        .. "; @post('" .. path .. "', {openWhenHidden: true, retry: 'never', filterSignals: {include: /^(q|state|severity|incident)$/}})"
+    return <>
+        <div class="detail-heading">
+            <div class="detail-meta">
+                <span class="reference">{ ("INC-%04d"):format(item.id) }</span>
+                { severity(item) }
+            </div>
+            <h2>{ item.title }</h2>
+            <p>{ item.detail }</p>
+        </div>
+        <dl class="facts">
+            <div><dt>Service</dt><dd>{ item.service }</dd></div>
+            <div><dt>Detected</dt><dd>{ item.created_at .. " UTC" }</dd></div>
+            <div><dt>Status</dt><dd><span class={ "state " .. item.status }>{ names[item.status] }</span></dd></div>
+        </dl>
+        <div class="next-step">
+            <h3>Suggested next step</h3>
+            <p>{ item.next_step }</p>
+        </div>
+        <form class="incident-action" method="post" action={ path } data-indicator="_saving" data-on:submit__prevent={ submit }>
+            <input type="hidden" name="q" value={ view.q } />
+            <input type="hidden" name="state" value={ view.state } />
+            <input type="hidden" name="severity" value={ view.severity } />
+            <button type="submit" class="button primary action-button" data-attr:disabled="$_saving">{ transition.label } <span aria-hidden="true">→</span></button>
+            <p class="notice" role="status">{ props.notice or "" }</p>
+        </form>
+    </>
+end
+
+local rows = {}
+for _, item in ipairs(props.items) do rows[#rows + 1] = incident_row(item) end
+local queue
+if #rows > 0 then
+    queue = <ul class="incidents">{ rows }</ul>
+else
+    queue = <div class="empty"><h3>No matching incidents</h3><p>Try a different search or filter.</p></div>
+end
+
+return <div id="incident-board" class="board">
+    <section class="queue panel" aria-labelledby="queue-title">
+        <header><h2 id="queue-title">Queue</h2><p aria-live="polite">{ #rows == 50 and "Showing 50 most recent" or (#rows .. (#rows == 1 and " incident" or " incidents")) }</p></header>
+        { queue }
+    </section>
+    <section id="incident-detail" class="detail panel" aria-label="Incident details">
+        { detail(props.selected) }
+    </section>
+</div>

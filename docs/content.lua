@@ -1088,12 +1088,40 @@ curl -i "$url" -H "If-None-Match: $etag"]],
         summary = "Load the bundled Datastar client, decode client signals, and stream SSE element patches.",
         sections = {
             {
+                id = "relay-example",
+                title = "Try the Relay incident desk",
+                blocks = {
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        code = [[zig build run -- examples/relay]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Open http://127.0.0.1:6977. Search for webhook to filter the queue as you type. Clear the search, open the checkout incident, and acknowledge or resolve it. Run the Cache degradation drill, watch the streamed steps, then open the new incident from the completion link. Stop updates cancels an active stream.",
+                    },
+                    {
+                        kind = "list",
+                        items = {
+                            "`data-bind` keeps the controls and Datastar signals in sync. The search and filters send signals with `@get`, and the handler reads them with `twig.datastar.signals(request)`.",
+                            "A triage action sends an `@post` request. Lua commits the status change to SQLite and returns updated LSX fragments for the queue, details, and totals in one SSE event.",
+                            "The drill uses `twig.datastar.stream` to send several patches for the same progress panel. A browser-side `AbortController` lets the user stop the stream.",
+                            "Ordinary HTTP requests still use full-page rendering and redirects. The SQLite file `examples/relay/relay.sqlite` stores the sample data and later changes.",
+                        },
+                    },
+                },
+            },
+            {
                 id = "bundled-client",
                 title = "Including the bundled client",
                 blocks = {
                     {
                         kind = "p",
                         text = "Twig embeds Datastar v1.0.5 directly in the server binary and serves it at `/_twig/datastar-1.0.5.js` with `Cache-Control: public, max-age=31536000, immutable`. Insert the script tag in your template `<head>` with `twig.datastar.script()`.",
+                    },
+                    {
+                        kind = "p",
+                        text = "To enable the Datastar Inspector, save your Datastar Pro `datastar-inspector.js` beside the site's `main.lua` and start Twig with `--debug`. The same helper loads and mounts the Inspector.",
                     },
                     {
                         kind = "code",
@@ -1490,9 +1518,9 @@ journalctl --user -u twig.service -f]],
                     {
                         kind = "api",
                         signature = "twig.datastar.script()",
-                        summary = "Return the `<script type=\"module\">` tag for Twig's bundled Datastar v1.0.5 client.",
+                        summary = "Return the script tags for Twig's bundled Datastar v1.0.5 client and the optional debug Inspector.",
                         details = {
-                            "Returns `'<script type=\"module\" src=\"/_twig/datastar-1.0.5.js\"></script>'`.",
+                            "Always includes the bundled client at `/_twig/datastar-1.0.5.js`. Includes the Inspector when Twig starts with `--debug` and finds `datastar-inspector.js` beside `main.lua`.",
                         },
                     },
                     {

@@ -24,6 +24,17 @@ const datastar_path = "/_twig/datastar-1.0.5.js";
 const datastar_script_tag = "<script type=\"module\" src=\"" ++ datastar_path ++ "\"></script>";
 const datastar_bundle = "/*!\n" ++ @embedFile("vendor/datastar/LICENSE.md") ++ "\n*/\n" ++
     @embedFile("vendor/datastar/datastar.js");
+const datastar_inspector_filename = "datastar-inspector.js";
+const datastar_inspector_path = "/_twig/" ++ datastar_inspector_filename;
+const datastar_debug_script_tags = datastar_script_tag ++
+    "\n<script type=\"module\" src=\"" ++ datastar_inspector_path ++ "\"></script>";
+const datastar_inspector_mount =
+    \\
+    \\;
+    \\if (!document.querySelector("datastar-inspector")) {
+    \\    document.body.append(document.createElement("datastar-inspector"));
+    \\}
+;
 
 const Config = struct {
     addr: []const u8,
@@ -37,6 +48,7 @@ const Site = struct {
     chunk_name: [:0]const u8,
     initial_script: ?[]const u8 = null,
     debug: bool,
+    datastar_inspector: ?[]const u8 = null,
     color: bool = false,
     revision: Watcher.Revision = .init(0),
     streams: StreamBudget = .{},
@@ -67,6 +79,7 @@ pub fn listen(
         .debug = options.debug,
         .color = options.debug and (Io.File.stderr().isTty(io) catch false),
     };
+    if (site.debug) site.datastar_inspector = try loadDatastarInspector(io, gpa, arena, path);
     var config: Config = .{ .addr = "127.0.0.1", .port = 8000 };
 
     // preload and compile main.lua to error fast for syntax errors
@@ -567,6 +580,7 @@ const LuaSite = struct {
                 .site_path = site.path,
                 .router = &self.router,
                 .debug = site.debug,
+                .datastar_script = if (site.datastar_inspector != null) datastar_debug_script_tags else datastar_script_tag,
                 .db_ctx = .{ .gpa = gpa, .io = io, .site_path = site.path },
             },
         };
@@ -751,6 +765,20 @@ fn logRequest(
     }
 }
 
+fn loadDatastarInspector(io: Io, gpa: Allocator, arena: Allocator, site_path: []const u8) !?[]const u8 {
+    const path = try std.fs.path.join(arena, &.{ site_path, datastar_inspector_filename });
+    const source = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.Canceled, error.OutOfMemory => return err,
+        else => {
+            log.warn("Could not load {s}: {t}", .{ path, err });
+            return null;
+        },
+    };
+    defer gpa.free(source);
+    return try std.mem.concat(arena, u8, &.{ source, datastar_inspector_mount });
+}
+
 fn dispatch(
     io: Io,
     arena: Allocator,
@@ -759,12 +787,19 @@ fn dispatch(
     req: *std.http.Server.Request,
     request: http.Request,
 ) !DispatchResult {
-    if (std.mem.eql(u8, request.path, datastar_path)) {
+    const is_datastar = std.mem.eql(u8, request.path, datastar_path);
+    const datastar_asset = if (is_datastar)
+        datastar_bundle
+    else if (std.mem.eql(u8, request.path, datastar_inspector_path))
+        site.datastar_inspector
+    else
+        null;
+    if (datastar_asset) |asset| {
         if (request.method == .GET or request.method == .HEAD) {
-            try req.respond(datastar_bundle, .{
+            try req.respond(asset, .{
                 .extra_headers = &.{
                     .{ .name = "Content-Type", .value = "text/javascript; charset=utf-8" },
-                    .{ .name = "Cache-Control", .value = "public, max-age=31536000, immutable" },
+                    .{ .name = "Cache-Control", .value = if (is_datastar) "public, max-age=31536000, immutable" else "no-store" },
                 },
             });
             return .{ .status = .ok };
@@ -1093,6 +1128,7 @@ const LuaContext = struct {
     site_path: []const u8,
     router: *Router,
     debug: bool = false,
+    datastar_script: []const u8 = datastar_script_tag,
     traceback: ?zlua.Idx = null,
     on_not_found: ?zlua.Idx = null,
     on_internal_server_error: ?zlua.Idx = null,
@@ -1203,7 +1239,8 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.setField(twig, "static");
 
     _ = lua.getField(twig, "datastar");
-    lua.pushCFunction(twig_datastar_script);
+    _ = lua.pushLString(ctx.datastar_script);
+    lua.pushCClosure(twig_datastar_script, 1);
     lua.setField(-2, "script");
     lua.pop(1);
 
@@ -1241,7 +1278,7 @@ fn twig_log(s: ?*zlua.LuaState) callconv(.c) c_int {
 
 fn twig_datastar_script(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
-    _ = lua.pushLString(datastar_script_tag);
+    lua.pushValue(lua.upvalueIndex(1));
     return 1;
 }
 

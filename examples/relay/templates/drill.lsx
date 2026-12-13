@@ -1,0 +1,32 @@
+local props = ...
+local twig = require("twig")
+local incident = props.incident
+if not props.drill then
+    return <div id="drill-progress" class="drill-progress" aria-live="polite">
+        <p>Run a drill to see simulated alerts arrive in stages. A completed drill adds an incident to the queue.</p>
+    </div>
+end
+
+local stages = {}
+for i, stage in ipairs(props.drill.stages) do
+    local state = i < props.step and "complete" or i == props.step and "running" or "waiting"
+    stages[i] = <li class={ state }><i aria-hidden="true"></i>{ stage }</li>
+end
+local inspect
+if incident then
+    local action = "if (!$_saving) { $q = ''; $state = 'all'; $severity = 'all'; $incident = " .. incident
+        .. "; const filters = document.getElementById('incident-filters'); "
+        .. "filters.requestSubmit(); filters.scrollIntoView() }"
+    inspect = <a class="drill-link" href={ twig.url_for("desk", nil, { incident = incident }) }
+        data-init="document.getElementById('incident-filters').requestSubmit()"
+        data-on:click__prevent={ action }>{ ("Inspect INC-%04d"):format(incident) } <span aria-hidden="true">→</span></a>
+end
+
+return <div id="drill-progress" class="drill-progress" aria-live="polite">
+    <div class="drill-progress-title"><strong>{ props.drill.label }</strong>
+        <span class="reference">{ incident and "Complete" or ("Step %d of %d"):format(props.step, #stages) }</span>
+    </div>
+    <ol class="stages">{ stages }</ol>
+    { inspect }
+    <p data-show="$_drillStopped" style="display:none">Updates stopped.</p>
+</div>

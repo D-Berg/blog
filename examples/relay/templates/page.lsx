@@ -1,0 +1,105 @@
+local props = ...
+local twig = require("twig")
+local view = props.view
+local signals = twig.json.encode({
+    q = view.q,
+    state = view.state,
+    severity = view.severity,
+    incident = view.incident or 0,
+    drill = "latency",
+    _saving = false,
+    _drillBusy = false,
+    _drillStopped = false,
+    _drillError = false,
+})
+
+local reload = [[
+    if (!$_saving) {
+        el.boardRequest?.abort();
+        el.boardRequest = new AbortController();
+        @get('/', {requestCancellation: el.boardRequest, filterSignals: {include: /^(q|state|severity|incident)$/}})
+    }
+]]
+
+local run_drill = [[
+    $_drillStopped = false; $_drillError = false;
+    el.drillRequest = new AbortController();
+    @post('/drill', {requestCancellation: el.drillRequest, openWhenHidden: true, retry: 'never', payload: {drill: $drill}})
+]]
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#17262a" />
+    <title>Relay · Incident desk</title>
+    <link rel="stylesheet" href="/assets/relay.css" />
+    { twig.raw(twig.datastar.script()) }
+</head>
+<body data-signals={ signals }>
+    <a class="skip" href="#main">Skip to incidents</a>
+    <aside class="sidebar">
+        <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Relay</a>
+        <nav aria-label="Workspace">
+            <a href="#main" class="active"><span class="nav-icon queue-icon" aria-hidden="true"></span> Incident desk</a>
+            <a href="#drill"><span class="nav-icon pulse-icon" aria-hidden="true"></span> Alert drill</a>
+        </nav>
+        <div class="sidebar-foot"><i class="online-dot" aria-hidden="true"></i> Local training workspace</div>
+    </aside>
+    <main id="main">
+        <header class="page-heading">
+            <div><h1>Incident desk</h1><p>Triage incoming alerts and track their resolution.</p></div>
+            <a class="button secondary heading-link" href="#drill"><span aria-hidden="true">↘</span> Alert drill</a>
+        </header>
+        { twig.raw(twig.render("templates/counts.lsx", props.counts)) }
+        <form id="incident-filters" class="filters" method="get" action="/" data-on:submit__prevent={ reload }>
+            <label class="search"><span>Search incidents</span>
+                <input type="search" name="q" value={ view.q } maxlength="80" placeholder="Search title or service…"
+                    data-bind="q" data-on:input="clearTimeout(el.searchTimer); el.searchTimer = setTimeout(() => el.form.requestSubmit(), 250)"
+                    data-attr:disabled="$_saving" />
+            </label>
+            <label><span id="status-label">Status</span>
+                <select name="state" aria-labelledby="status-label" data-bind="state" data-on:change="queueMicrotask(() => el.form.requestSubmit())" data-attr:disabled="$_saving">
+                    <option value="all" selected={ view.state == "all" }>All statuses</option>
+                    <option value="open" selected={ view.state == "open" }>Open</option>
+                    <option value="acknowledged" selected={ view.state == "acknowledged" }>Acknowledged</option>
+                    <option value="resolved" selected={ view.state == "resolved" }>Resolved</option>
+                </select>
+            </label>
+            <label><span id="severity-label">Severity</span>
+                <select name="severity" aria-labelledby="severity-label" data-bind="severity" data-on:change="queueMicrotask(() => el.form.requestSubmit())" data-attr:disabled="$_saving">
+                    <option value="all" selected={ view.severity == "all" }>All severities</option>
+                    <option value="critical" selected={ view.severity == "critical" }>Critical</option>
+                    <option value="warning" selected={ view.severity == "warning" }>Warning</option>
+                    <option value="info" selected={ view.severity == "info" }>Info</option>
+                </select>
+            </label>
+            <button class="button secondary" type="submit" data-attr:disabled="$_saving">Refresh queue</button>
+        </form>
+        { twig.raw(twig.render("templates/board.lsx", props)) }
+        <section id="drill" class="drill panel" aria-labelledby="drill-title">
+            <div>
+                <h2 id="drill-title">Alert drill</h2>
+                <form method="post" action="/drill" data-indicator="_drillBusy" data-on:submit__prevent={ run_drill }
+                    data-on:datastar-fetch__window="if (evt.detail.el === el && evt.detail.type === 'error') $_drillError = true">
+                    <label><span id="scenario-label">Scenario</span>
+                        <select name="drill" aria-labelledby="scenario-label" data-bind="drill" data-attr:disabled="$_drillBusy">
+                            <option value="latency">Checkout latency</option>
+                            <option value="cache">Cache degradation</option>
+                        </select>
+                    </label>
+                    <div class="drill-actions">
+                        <button class="button primary" type="submit" data-attr:disabled="$_drillBusy">Run drill</button>
+                        <button class="button secondary" type="button" disabled data-attr:disabled="!$_drillBusy"
+                            data-on:click="$_drillStopped = true; el.form.drillRequest?.abort()">Stop updates</button>
+                    </div>
+                </form>
+            </div>
+            { twig.raw(twig.render("templates/drill.lsx", {})) }
+            <p class="drill-error" role="status" data-show="$_drillError" style="display:none">The drill could not start. Try again when a stream is available.</p>
+        </section>
+    </main>
+</body>
+</html>
+</>

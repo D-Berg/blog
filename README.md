@@ -31,6 +31,7 @@ For a site in a separate workspace, export the embedded definitions with `twig -
 | Flask-style routing | Hello World, a URL parameter, GET and POST on the same URL, and a deliberate Lua error | `http://127.0.0.1:6973` |
 | Flask-style templates | An LSX greeting, static CSS, and a deliberate missing-template error | `http://127.0.0.1:6974` |
 | JSON API | JSON responses, request decoding, and input validation | `http://127.0.0.1:6976` |
+| Relay | A Datastar incident desk with live search, SQLite-backed triage, and a cancellable alert drill | `http://127.0.0.1:6977` |
 
 Run each demo in its own terminal.
 
@@ -41,6 +42,7 @@ zig build run -- --watch examples/interline
 zig build run -- --debug examples/flask_routing
 zig build run -- --debug examples/flask_templates
 zig build run -- examples/json-api
+zig build run -- examples/relay
 ```
 
 The two Flask-style demos adapt the routing, HTTP methods, templates, and static-file examples to Lua and LSX. [Flask quickstart](https://flask.palletsprojects.com/en/stable/quickstart/)
@@ -141,7 +143,13 @@ local twig = require("twig")
 
 The JavaScript and its license are vendored in `src/vendor/datastar`. The vendored bundle omits the upstream source-map reference. [Datastar v1.0.5](https://github.com/starfederation/datastar/releases/tag/v1.0.5)
 
+To enable the Inspector, save your Datastar Pro `datastar-inspector.js` beside the site's `main.lua` and start Twig with `--debug`. `twig.datastar.script()` then loads and mounts the Inspector on pages that use the helper. [Datastar Inspector](https://data-star.dev/pro#datastar-inspector)
+
 Use `twig.datastar.signals(request)` to read the decoded signal table from requests with `Datastar-Request: true`. Twig reads the `datastar` query field for GET, HEAD, and DELETE, or an `application/json` body for other methods. JSON objects and arrays become Lua tables, and JSON null becomes `twig.json_null`. The helper returns `nil` for ordinary requests and an empty table for Datastar requests without signals. Twig returns `400` for malformed signals.
+
+Try [Relay](examples/relay/main.lua) at `http://127.0.0.1:6977`. Search for **webhook**, clear the search, then acknowledge and resolve the checkout incident. Run **Cache degradation** under **Alert drill** and watch Twig stream the steps. Open the incident created by the drill to see it in the queue. Use **Stop updates** to cancel a running stream.
+
+Relay uses `data-bind` for browser signals and sends them to Lua handlers with Datastar's `@get` and `@post` actions. Twig renders LSX fragments for the queue, selected incident, totals, and drill progress. SQLite stores incident state in `examples/relay/relay.sqlite`, so changes survive a page reload or server restart. Search, filters, and triage actions also work with ordinary links and forms when JavaScript is disabled. [Datastar backend requests](https://data-star.dev/guide/backend_requests)
 
 In Interline, choose **Ridge**, open **Summit Falls**, and track the train. Click **Run simulation** to watch the platform change in the timetable, journey panel, and service feed. You can stop or replay the stream, then switch lines or refresh the board to inspect the current simulated departures. Datastar keeps the tracking signal in the browser while Twig renders each update.
 

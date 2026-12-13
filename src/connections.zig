@@ -8,7 +8,7 @@ pub const Event = union(enum) {
     failed: anyerror,
 };
 
-const max_idle = 2048;
+pub const max_connections = 4096;
 const idle_ms = 5000;
 
 pub const Connection = struct {
@@ -18,11 +18,6 @@ pub const Connection = struct {
     seek: usize = 0,
     end: usize = 0,
     read_timeout_ms: i64 = 5000,
-
-    pub fn close(self: *Connection, io: Io, gpa: std.mem.Allocator) void {
-        self.stream.close(io);
-        gpa.destroy(self);
-    }
 };
 
 pub const Pool = struct {
@@ -32,6 +27,9 @@ pub const Pool = struct {
     parked: Io.Queue(*Connection),
     events: Io.Queue(Event),
     stopping: std.atomic.Value(bool) = .init(false),
+    slots: Io.Semaphore = .{ .permits = max_connections },
+    wake_pending: std.atomic.Value(bool) = .init(false),
+    waiting_for_work_slot: std.atomic.Value(bool) = .init(false),
     pipe: if (unix) [2]posix.fd_t else void,
 
     pub fn init(io: Io, gpa: std.mem.Allocator, work: []*Connection, parked: []*Connection, events: []Event) !Pool {
@@ -63,18 +61,33 @@ pub const Pool = struct {
 
     pub fn discardQueued(self: *Pool) void {
         for ([_]*Io.Queue(*Connection){ &self.work, &self.parked }) |queue| {
-            while (queue.getOneUncancelable(self.io)) |conn| conn.close(self.io, self.gpa) else |_| {}
+            while (queue.getOneUncancelable(self.io)) |conn| self.close(conn) else |_| {}
         }
     }
 
+    pub fn close(self: *Pool, conn: *Connection) void {
+        conn.stream.close(self.io);
+        self.gpa.destroy(conn);
+        self.slots.post(self.io);
+    }
+
+    pub fn takeWork(self: *Pool) (Io.QueueClosedError || Io.Cancelable)!*Connection {
+        const conn = try self.work.getOne(self.io);
+        if (unix and self.waiting_for_work_slot.load(.acquire) and
+            self.waiting_for_work_slot.swap(false, .acq_rel))
+            self.notifyPoller();
+        return conn;
+    }
+
     pub fn park(self: *Pool, conn: *Connection) !void {
-        if (conn.seek != conn.end) {
-            if (try self.work.put(self.io, &.{conn}, 0) == 0) return error.ConnectionQueueFull;
-            return;
-        }
         conn.expires = Io.Clock.awake.now(self.io).toMilliseconds() + idle_ms;
-        if (try self.parked.put(self.io, &.{conn}, 0) == 0) return error.ConnectionQueueFull;
-        wake(self.pipe[1]);
+        // Every live connection owns a slot, so the handoff queue has room.
+        try self.parked.putOne(self.io, conn);
+        self.notifyPoller();
+    }
+
+    fn notifyPoller(self: *Pool) void {
+        if (!self.wake_pending.swap(true, .acq_rel)) wake(self.pipe[1]);
     }
 
     pub fn accept(self: *Pool, listener: *Io.net.Server) void {
@@ -86,6 +99,11 @@ pub const Pool = struct {
 
     fn acceptLoop(self: *Pool, listener: *Io.net.Server) !void {
         while (!self.stopping.load(.acquire)) {
+            // Wait before accept so the kernel backlog absorbs bursts while
+            // the server is at capacity.
+            try self.slots.wait(self.io);
+            var handed_off = false;
+            defer if (!handed_off) self.slots.post(self.io);
             const stream = listener.accept(self.io) catch |err| switch (err) {
                 error.ConnectionAborted, error.BlockedByFirewall, error.ProtocolFailure => continue,
                 error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
@@ -99,18 +117,19 @@ pub const Pool = struct {
                 return err;
             };
             conn.* = .{ .stream = stream };
+            handed_off = true;
             if (unix) {
                 configure(stream.socket.handle) catch {
-                    conn.close(self.io, self.gpa);
+                    self.close(conn);
                     continue;
                 };
                 self.park(conn) catch |err| {
-                    conn.close(self.io, self.gpa);
-                    if (err != error.ConnectionQueueFull) return err;
+                    self.close(conn);
+                    return err;
                 };
             } else {
                 self.work.putOne(self.io, conn) catch |err| {
-                    conn.close(self.io, self.gpa);
+                    self.close(conn);
                     return err;
                 };
             }
@@ -123,32 +142,44 @@ pub const Pool = struct {
     }
 
     fn pollLoop(self: *Pool) !void {
-        var fds: [max_idle + 1]posix.pollfd = undefined;
-        var pending: [max_idle]*Connection = undefined;
-        var ready: [max_idle]*Connection = undefined;
+        var fds: [max_connections + 1]posix.pollfd = undefined;
+        var pending: [max_connections]*Connection = undefined;
+        var ready: Ready = .{};
         var count: usize = 0;
-        defer for (pending[0..count]) |conn| conn.close(self.io, self.gpa);
+        defer {
+            for (pending[0..count]) |conn| self.close(conn);
+            while (ready.len != 0) {
+                const batch = ready.front();
+                for (batch) |conn| self.close(conn);
+                ready.consume(batch.len);
+            }
+        }
         fds[0] = .{ .fd = self.pipe[0], .events = posix.POLL.IN, .revents = 0 };
 
         var timeout: i32 = -1;
         while (!self.stopping.load(.acquire)) {
             _ = try posix.poll(fds[0 .. count + 1], timeout);
+            if (fds[0].revents != 0) {
+                var bytes: [1024]u8 = undefined;
+                // Producers that saw the old flag have already queued their work.
+                _ = std.c.read(self.pipe[0], &bytes, bytes.len);
+                self.wake_pending.store(false, .release);
+            }
             if (signal_received.load(.acquire)) {
                 self.events.putOneUncancelable(self.io, .shutdown) catch {};
                 return;
             }
             if (self.stopping.load(.acquire)) return;
+
             const now = Io.Clock.awake.now(self.io).toMilliseconds();
             timeout = -1;
-            var ready_len: usize = 0;
             var index: usize = 0;
             while (index < count) {
                 const conn = pending[index];
                 if (fds[index + 1].revents != 0) {
-                    ready[ready_len] = conn;
-                    ready_len += 1;
+                    ready.append(conn);
                 } else if (conn.expires <= now) {
-                    conn.close(self.io, self.gpa);
+                    self.close(conn);
                 } else {
                     const remaining: i32 = @intCast(conn.expires - now);
                     timeout = if (timeout < 0) remaining else @min(timeout, remaining);
@@ -160,21 +191,13 @@ pub const Pool = struct {
                 fds[index + 1] = fds[count + 1];
             }
 
-            const accepted = self.work.putUncancelable(self.io, ready[0..ready_len], 0) catch 0;
-            for (ready[accepted..ready_len]) |conn| conn.close(self.io, self.gpa);
-
-            if (fds[0].revents != 0) {
-                var bytes: [1024]u8 = undefined;
-                // One read is enough. An unread wakeup keeps the pipe readable.
-                _ = std.c.read(self.pipe[0], &bytes, bytes.len);
-            }
             var incoming: [128]*Connection = undefined;
             var batches: usize = 0;
             while (batches < 8) : (batches += 1) {
                 const len = self.parked.getUncancelable(self.io, &incoming, 0) catch 0;
                 for (incoming[0..len]) |conn| {
-                    if (count == max_idle) {
-                        conn.close(self.io, self.gpa);
+                    if (conn.seek != conn.end) {
+                        ready.append(conn);
                         continue;
                     }
                     pending[count] = conn;
@@ -187,8 +210,40 @@ pub const Pool = struct {
             } else {
                 timeout = 0;
             }
+
+            while (ready.len != 0) {
+                const batch = ready.front();
+                // Arm before putting work so a concurrent dequeue cannot leave
+                // the poller asleep while a worker has made space.
+                self.waiting_for_work_slot.store(true, .release);
+                const accepted = self.work.putUncancelable(self.io, batch, 0) catch return;
+                ready.consume(accepted);
+                if (accepted < batch.len) break;
+            }
+            if (ready.len == 0) self.waiting_for_work_slot.store(false, .release);
         }
     }
+
+    const Ready = struct {
+        items: [max_connections]*Connection = undefined,
+        head: usize = 0,
+        len: usize = 0,
+
+        fn append(self: *Ready, conn: *Connection) void {
+            std.debug.assert(self.len < self.items.len);
+            self.items[(self.head + self.len) % self.items.len] = conn;
+            self.len += 1;
+        }
+
+        fn front(self: *const Ready) []const *Connection {
+            return self.items[self.head..][0..@min(self.len, self.items.len - self.head)];
+        }
+
+        fn consume(self: *Ready, count: usize) void {
+            self.head = (self.head + count) % self.items.len;
+            self.len -= count;
+        }
+    };
 };
 
 fn wakePipe() ![2]posix.fd_t {

@@ -398,6 +398,10 @@ zig build run -- [--watch] [--debug] [--types] [--version] [site-directory]],
                     },
                     {
                         kind = "p",
+                        text = "Twig admits up to 4,096 connections at a time. At capacity, new connections wait in the operating system's listen backlog. On Unix, readable sockets wait in the poller until a worker has room.",
+                    },
+                    {
+                        kind = "p",
                         text = "Unix parks idle keep-alive connections for up to five seconds. Windows uses a one-second keep-alive idle timeout. On Unix, `SIGINT` or `SIGTERM` stops accepting connections and gives in-flight requests up to ten seconds to finish.",
                     },
                 },

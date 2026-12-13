@@ -130,6 +130,8 @@ On Linux and macOS, `--watch` scans the site directory every 250 ms, including n
 
 On Unix, Twig parks idle connections in a POSIX poll loop and closes them after five seconds. It gives request headers five seconds and a stalled write five seconds. Windows uses timed standard-library I/O, with a one-second idle timeout between keep-alive requests. Route registration accepts up to 128 path segments.
 
+Twig admits up to 4,096 connections at a time. At capacity, new connections wait in the operating system's listen backlog. On Unix, readable connections wait in the poller until a worker has room to take them.
+
 On Unix, SIGINT or SIGTERM stops accepting connections, closes queued connections, and gives in-flight requests up to ten seconds to finish. On Windows, Ctrl+C and Ctrl+Break initiate the same drain.
 
 ## Run under systemd

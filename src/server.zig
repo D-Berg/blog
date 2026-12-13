@@ -160,14 +160,14 @@ pub fn listen(
     var tcp_server = try address.listen(io, .{
         .mode = .stream,
         .protocol = .tcp,
-        .kernel_backlog = 1024,
+        .kernel_backlog = connections.max_connections,
         .reuse_address = true,
     });
     var listener_open = true;
     defer if (listener_open) tcp_server.deinit(io);
 
     var work_buf: [512]*connections.Connection = undefined;
-    var parked_buf: [1024]*connections.Connection = undefined;
+    var parked_buf: [connections.max_connections]*connections.Connection = undefined;
     var events_buf: [4]connections.Event = undefined;
     var pool = try connections.Pool.init(io, gpa, &work_buf, &parked_buf, &events_buf);
     defer pool.deinit();
@@ -216,16 +216,15 @@ fn shutdownDeadline(io: Io) void {
 }
 
 fn workerLoop(pool: *connections.Pool, site: *Site, lua_sites: *LuaPool) Io.Cancelable!void {
-    const io = pool.io;
     var arena: std.heap.ArenaAllocator = .init(pool.gpa);
     defer arena.deinit();
     while (true) {
-        const conn = pool.work.getOne(io) catch |err| switch (err) {
+        const conn = pool.takeWork() catch |err| switch (err) {
             error.Closed => return,
             error.Canceled => return error.Canceled,
         };
         var owned = true;
-        defer if (owned) conn.close(io, pool.gpa);
+        defer if (owned) pool.close(conn);
         if (pool.stopping.load(.acquire)) return;
         const keep_alive = serveConnection(pool, site, lua_sites, &arena, conn) catch |err| switch (err) {
             error.Canceled => return error.Canceled,

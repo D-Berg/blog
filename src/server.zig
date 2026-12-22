@@ -25,6 +25,7 @@ const datastar_bundle = "/*!\n" ++ @embedFile("vendor/datastar/LICENSE.md") ++ "
     @embedFile("vendor/datastar/datastar.js");
 const datastar_inspector_filename = "datastar-inspector.js";
 const datastar_inspector_path = "/_twig/" ++ datastar_inspector_filename;
+const live_reload_path = "/_twig/reload";
 const datastar_debug_script_tags = datastar_script_tag ++
     "\n<script type=\"module\" src=\"" ++ datastar_inspector_path ++ "\"></script>";
 const datastar_inspector_mount =
@@ -42,6 +43,7 @@ const Config = struct {
 };
 
 const Site = struct {
+    gpa: Allocator,
     path: []const u8,
     main_path: []const u8,
     chunk_name: [:0]const u8,
@@ -51,10 +53,74 @@ const Site = struct {
     color: bool = false,
     revision: Watcher.Revision = .init(0),
     streams: StreamBudget = .{},
+
+    // Reload error surfaced directly in the browser in `--debug` mode.
+    reload_err_mutex: Io.Mutex = .init,
+    reload_err_rev: usize = 0,
+    reload_err_msg: ?[]u8 = null,
+
+    // Read-only route snapshot for serving static files without leasing a Lua VM.
+    static_lock: Io.RwLock = .init,
+    static_router: Router = .empty,
+    static_rev: usize = 0,
+    has_static: std.atomic.Value(bool) = .init(false),
+    static_custom_not_found: bool = false,
+    static_custom_failure: bool = false,
+
+    fn deinit(self: *Site) void {
+        if (self.reload_err_msg) |msg| self.gpa.free(msg);
+        self.static_router.deinit(self.gpa);
+    }
+
+    fn syncStaticSnapshot(self: *Site, io: Io, active: *const LuaSite, rev: usize) void {
+        self.static_lock.lockUncancelable(io);
+        defer self.static_lock.unlock(io);
+        if (rev < self.static_rev) return;
+        const has = active.router.hasStaticRoutes();
+        self.static_router.deinit(self.gpa);
+        self.static_router = .empty;
+        if (has) {
+            self.static_router = active.router.cloneWithoutLua(self.gpa) catch .empty;
+        }
+        self.static_rev = rev;
+        self.static_custom_not_found = active.ctx.on_not_found != null;
+        self.static_custom_failure = !self.debug and active.ctx.on_internal_server_error != null;
+        self.has_static.store(has and self.static_router.nodes.items.len > 0, .release);
+    }
+
+    fn setReloadError(self: *Site, io: Io, rev: usize, msg: []const u8) void {
+        self.reload_err_mutex.lockUncancelable(io);
+        defer self.reload_err_mutex.unlock(io);
+        if (rev < self.reload_err_rev) return;
+        if (self.reload_err_msg) |old| self.gpa.free(old);
+        self.reload_err_msg = self.gpa.dupe(u8, msg) catch null;
+        self.reload_err_rev = rev;
+    }
+
+    fn clearReloadError(self: *Site, io: Io, rev: usize) void {
+        self.reload_err_mutex.lockUncancelable(io);
+        defer self.reload_err_mutex.unlock(io);
+        if (rev < self.reload_err_rev) return;
+        if (self.reload_err_msg) |old| {
+            self.gpa.free(old);
+            self.reload_err_msg = null;
+        }
+        self.reload_err_rev = rev;
+    }
+
+    fn copyReloadError(self: *Site, io: Io, arena: Allocator) ?[]const u8 {
+        if (!self.debug) return null;
+        const rev = self.revision.load(.acquire);
+        self.reload_err_mutex.lockUncancelable(io);
+        defer self.reload_err_mutex.unlock(io);
+        if (self.reload_err_rev == rev) {
+            if (self.reload_err_msg) |msg| return arena.dupe(u8, msg) catch msg;
+        }
+        return null;
+    }
 };
 
 pub const ListenOptions = struct {
-    watch: bool = false,
     debug: bool = false,
 };
 
@@ -66,18 +132,19 @@ pub fn listen(
     path: []const u8,
     options: ListenOptions,
 ) !void {
-    const watch = options.watch or options.debug;
-    var watcher = if (watch) try Watcher.init(io, gpa, path) else null;
-    defer if (watcher) |*w| w.deinit();
+    var watcher = try Watcher.init(io, gpa, path);
+    defer watcher.deinit();
 
     const main_lua_path = try std.fs.path.join(arena, &.{ path, "main.lua" });
     var site: Site = .{
+        .gpa = gpa,
         .path = path,
         .main_path = main_lua_path,
         .chunk_name = try std.fmt.allocPrintSentinel(arena, "@{s}", .{main_lua_path}, 0),
         .debug = options.debug,
         .color = options.debug and (Io.File.stderr().isTty(io) catch false),
     };
+    defer site.deinit();
     if (site.debug) site.datastar_inspector = try loadDatastarInspector(io, gpa, arena, path);
     var config: Config = .{ .addr = "127.0.0.1", .port = 8000 };
 
@@ -156,10 +223,10 @@ pub fn listen(
     }
 
     site.initial_script = main_lua_compiled_writer.written();
-    var watch_task = if (watcher) |*w| try io.concurrent(Watcher.run, .{ w, io, &site.revision }) else null;
-    defer if (watch_task) |*task| task.cancel(io) catch {};
+    var watch_task = try io.concurrent(Watcher.run, .{ &watcher, io, &site.revision });
+    defer watch_task.cancel(io) catch {};
     if (options.debug) log.info("debug mode: on", .{});
-    if (watch) log.info("watching {s} for file changes", .{path});
+    log.info("watching {s} for file changes", .{path});
 
     const address = try net.IpAddress.parseIp4(config.addr, config.port);
 
@@ -168,6 +235,10 @@ pub fn listen(
 
     var lua_sites = try LuaPool.init(io, gpa, &site, n_workers);
     defer lua_sites.deinit();
+    if (lua_sites.workers[0]) |*first_worker| {
+        site.syncStaticSnapshot(io, first_worker.active, 0);
+        if (site.debug) logRoutes(arena, &first_worker.active.router);
+    }
 
     var tcp_server = try address.listen(io, .{
         .mode = .stream,
@@ -313,73 +384,89 @@ fn serveConnection(
     return false;
 }
 
+// LIFO pool backed by std.Io.Mutex + std.Io.Condition so worker threads keep
+// reusing the same CPU-cache-hot LuaSite.
 const LuaPool = struct {
     gpa: Allocator,
     workers: []?WorkerSite,
-    ready_buf: []*WorkerSite,
-    vacant_buf: []*?WorkerSite,
-    ready: Io.Queue(*WorkerSite),
-    vacant: Io.Queue(*?WorkerSite),
+    ready_stack: []*WorkerSite,
+    ready_len: usize = 0,
+    vacant_stack: []*?WorkerSite,
+    vacant_len: usize = 0,
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
     retry_at: std.atomic.Value(i64) = .init(0),
 
     fn init(io: Io, gpa: Allocator, site: *const Site, count: usize) !LuaPool {
         const workers = try gpa.alloc(?WorkerSite, count);
         errdefer gpa.free(workers);
         @memset(workers, null);
-        const ready_buf = try gpa.alloc(*WorkerSite, count);
-        errdefer gpa.free(ready_buf);
-        const vacant_buf = try gpa.alloc(*?WorkerSite, count - 1);
-        errdefer gpa.free(vacant_buf);
+        const ready_stack = try gpa.alloc(*WorkerSite, count);
+        errdefer gpa.free(ready_stack);
+        const vacant_stack = try gpa.alloc(*?WorkerSite, count - 1);
+        errdefer gpa.free(vacant_stack);
         var pool: LuaPool = .{
             .gpa = gpa,
             .workers = workers,
-            .ready_buf = ready_buf,
-            .vacant_buf = vacant_buf,
-            .ready = .init(ready_buf),
-            .vacant = .init(vacant_buf),
+            .ready_stack = ready_stack,
+            .vacant_stack = vacant_stack,
         };
 
         // Execute the entry point once before binding so startup errors still fail fast.
-        workers[0] = .{ .active = try LuaSite.create(io, gpa, site, site.initial_script) };
-        pool.release(io, &workers[0].?);
-        for (workers[1..]) |*slot| pool.vacant.putOneUncancelable(io, slot) catch unreachable;
+        workers[0] = .{ .active = try LuaSite.create(io, gpa, site, site.initial_script, null) };
+        pool.ready_stack[0] = &workers[0].?;
+        pool.ready_len = 1;
+        for (workers[1..], 0..) |*slot, i| pool.vacant_stack[i] = slot;
+        pool.vacant_len = count - 1;
         return pool;
     }
 
     fn deinit(self: *LuaPool) void {
         for (self.workers) |slot| if (slot) |worker| worker.active.destroy();
-        self.gpa.free(self.vacant_buf);
-        self.gpa.free(self.ready_buf);
+        self.gpa.free(self.vacant_stack);
+        self.gpa.free(self.ready_stack);
         self.gpa.free(self.workers);
     }
 
     fn lease(self: *LuaPool, io: Io, site: *const Site) Io.Cancelable!*WorkerSite {
-        var ready: [1]*WorkerSite = undefined;
-        if ((self.ready.get(io, &ready, 0) catch |err| switch (err) {
-            error.Closed => unreachable,
-            error.Canceled => return error.Canceled,
-        }) != 0) return ready[0];
+        var slot_to_init: ?*?WorkerSite = null;
+        {
+            try self.mutex.lock(io);
+            defer self.mutex.unlock(io);
 
-        if (Io.Clock.awake.now(io).toMilliseconds() >= self.retry_at.load(.acquire)) {
-            var vacant: [1]*?WorkerSite = undefined;
-            if ((self.vacant.get(io, &vacant, 0) catch |err| switch (err) {
-                error.Closed => unreachable,
-                error.Canceled => return error.Canceled,
-            }) != 0) {
-                if (try self.initializeSlot(io, site, vacant[0])) |worker| return worker;
+            if (self.ready_len > 0) {
+                self.ready_len -= 1;
+                return self.ready_stack[self.ready_len];
+            }
+
+            if (self.vacant_len > 0 and Io.Clock.awake.now(io).toMilliseconds() >= self.retry_at.load(.acquire)) {
+                self.vacant_len -= 1;
+                slot_to_init = self.vacant_stack[self.vacant_len];
+            } else {
+                while (self.ready_len == 0) try self.cond.wait(io, &self.mutex);
+                self.ready_len -= 1;
+                return self.ready_stack[self.ready_len];
             }
         }
 
-        return self.ready.getOne(io) catch |err| switch (err) {
-            error.Closed => unreachable,
-            error.Canceled => return error.Canceled,
-        };
+        if (slot_to_init) |slot| {
+            if (try self.initializeSlot(io, site, slot)) |worker| return worker;
+        }
+
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        while (self.ready_len == 0) try self.cond.wait(io, &self.mutex);
+        self.ready_len -= 1;
+        return self.ready_stack[self.ready_len];
     }
 
     fn initializeSlot(self: *LuaPool, io: Io, site: *const Site, slot: *?WorkerSite) Io.Cancelable!?*WorkerSite {
         const revision = site.revision.load(.acquire);
-        const active = LuaSite.create(io, self.gpa, site, if (revision == 0) site.initial_script else null) catch |err| {
-            defer self.vacant.putOneUncancelable(io, slot) catch unreachable;
+        const active = LuaSite.create(io, self.gpa, site, if (revision == 0) site.initial_script else null, null) catch |err| {
+            self.mutex.lockUncancelable(io);
+            self.vacant_stack[self.vacant_len] = slot;
+            self.vacant_len += 1;
+            self.mutex.unlock(io);
             if (err == error.Canceled) return error.Canceled;
             const now = Io.Clock.awake.now(io).toMilliseconds();
             if (self.retry_at.swap(now + 1000, .acq_rel) <= now)
@@ -391,7 +478,11 @@ const LuaPool = struct {
     }
 
     fn release(self: *LuaPool, io: Io, worker: *WorkerSite) void {
-        self.ready.putOneUncancelable(io, worker) catch unreachable;
+        self.mutex.lockUncancelable(io);
+        self.ready_stack[self.ready_len] = worker;
+        self.ready_len += 1;
+        self.cond.signal(io);
+        self.mutex.unlock(io);
     }
 };
 
@@ -399,16 +490,28 @@ const WorkerSite = struct {
     active: *LuaSite,
     revision: usize = 0,
 
-    fn refresh(self: *WorkerSite, site: *const Site) Io.Cancelable!void {
+    fn refresh(self: *WorkerSite, site: *Site) Io.Cancelable!void {
         const revision = site.revision.load(.acquire);
         if (revision == self.revision) return;
 
-        const replacement = LuaSite.create(self.active.ctx.io, self.active.ctx.gpa, site, null) catch |err| {
+        const io = self.active.ctx.io;
+        const gpa = self.active.ctx.gpa;
+        var err_msg: ?[]u8 = null;
+        defer if (err_msg) |m| gpa.free(m);
+
+        const replacement = LuaSite.create(io, gpa, site, null, &err_msg) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             self.revision = revision;
+            if (err_msg) |m| {
+                site.setReloadError(io, revision, m);
+            } else {
+                site.setReloadError(io, revision, @errorName(err));
+            }
             log.warn("Keeping the previous Lua site after reload failed: {t}", .{err});
             return;
         };
+        site.clearReloadError(io, revision);
+        site.syncStaticSnapshot(io, replacement, revision);
         self.active.destroy();
         self.active = replacement;
         self.revision = revision;
@@ -431,12 +534,14 @@ fn loadMain(io: Io, gpa: Allocator, lua: *const zlua.State, site: *const Site) !
 pub fn runTests(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) !void {
     const main_path = try std.fs.path.join(arena, &.{ path, "main.lua" });
     var site: Site = .{
+        .gpa = gpa,
         .path = path,
         .main_path = main_path,
         .chunk_name = try std.fmt.allocPrintSentinel(arena, "@{s}", .{main_path}, 0),
         .debug = false,
         .streams = .{ .limit = 1 },
     };
+    defer site.deinit();
     var pool = try LuaPool.init(io, gpa, &site, 1);
     defer pool.deinit();
 
@@ -573,7 +678,7 @@ const LuaSite = struct {
     router: Router = .empty,
     ctx: LuaContext,
 
-    fn create(io: Io, gpa: Allocator, site: *const Site, compiled: ?[]const u8) !*LuaSite {
+    fn create(io: Io, gpa: Allocator, site: *const Site, compiled: ?[]const u8, err_out: ?*?[]u8) !*LuaSite {
         const self = try gpa.create(LuaSite);
         errdefer gpa.destroy(self);
         self.* = .{
@@ -588,6 +693,7 @@ const LuaSite = struct {
                 .datastar_script = if (site.datastar_inspector != null) datastar_debug_script_tags else datastar_script_tag,
                 .db_ctx = .{ .gpa = gpa, .io = io, .site_path = site.path },
                 .render_state = .init(gpa),
+                .json_state = .init(gpa),
             },
         };
 
@@ -619,6 +725,7 @@ const LuaSite = struct {
         }
 
         self.ctx.bhp_render_ref = lsx.lua_render.install(lua, &self.ctx.render_state);
+        http.installRequestMetatable(lua, &self.ctx.request_state);
 
         _ = lua.getGlobal("package");
         _ = lua.getField(-1, "preload");
@@ -635,10 +742,15 @@ const LuaSite = struct {
         if (compiled) |script| {
             try lua.loadBuffer(script, site.chunk_name);
         } else {
-            try loadMain(io, gpa, lua, site);
+            loadMain(io, gpa, lua, site) catch |err| {
+                if (err_out) |out| out.* = gpa.dupe(u8, luaErrorMessage(lua)) catch null;
+                return err;
+            };
         }
         lua.pcall(0, 0, 0) catch |err| {
-            log.warn("Could not execute {s}: {s}", .{ site.main_path, luaErrorMessage(lua) });
+            const msg = luaErrorMessage(lua);
+            if (err_out) |out| out.* = gpa.dupe(u8, msg) catch null;
+            log.warn("Could not execute {s}: {s}", .{ site.main_path, msg });
             return err;
         };
 
@@ -676,6 +788,7 @@ fn handleRequest(
     defer _ = arena_impl.reset(.{ .retain_with_limit = 1024 * 1024 });
     const arena = arena_impl.allocator();
     var req = received;
+    const start_ns: i96 = if (site.debug) Io.Clock.awake.now(io).nanoseconds else 0;
     const method = req.head.method;
     const version = req.head.version;
     const target = if (site.debug) try arena.dupe(u8, req.head.target) else "";
@@ -696,12 +809,12 @@ fn handleRequest(
         };
         req.head.expect = null;
         try respondText(&req, status, false);
-        if (site.debug) logRequest(io, site.color, peer, method, target, version, status);
+        if (site.debug) logRequest(io, site.color, peer, method, target, version, status, Io.Clock.awake.now(io).nanoseconds - start_ns);
         return false;
     };
 
     const result = try dispatch(io, arena, site, lua_sites, &req, request);
-    if (site.debug) logRequest(io, site.color, peer, method, target, version, result.status);
+    if (site.debug) logRequest(io, site.color, peer, method, target, version, result.status, Io.Clock.awake.now(io).nanoseconds - start_ns);
     return !result.close and req.head.keep_alive and req.server.reader.state == .ready;
 }
 
@@ -734,6 +847,35 @@ fn formatTimestamp(buf: []u8, unix_seconds: i64) []const u8 {
     }) catch "-";
 }
 
+fn formatDuration(buf: []u8, elapsed_ns: i96) []const u8 {
+    const ns: u64 = if (elapsed_ns > 0) @intCast(@min(elapsed_ns, std.math.maxInt(u64))) else 0;
+    if (ns < 1_000) return std.fmt.bufPrint(buf, "{d}ns", .{ns}) catch "-";
+    if (ns < 1_000_000) return std.fmt.bufPrint(buf, "{d}us", .{ns / 1_000}) catch "-";
+    if (ns < 1_000_000_000) {
+        const ms = @as(f64, @floatFromInt(ns)) / 1_000_000.0;
+        return std.fmt.bufPrint(buf, "{d:.2}ms", .{ms}) catch "-";
+    }
+    const s = @as(f64, @floatFromInt(ns)) / 1_000_000_000.0;
+    return std.fmt.bufPrint(buf, "{d:.2}s", .{s}) catch "-";
+}
+
+fn logRoutes(arena: Allocator, r: *const Router) void {
+    var list: std.ArrayList(Router.RouteInfo) = .empty;
+    defer list.deinit(arena);
+    r.collectRoutes(arena, &list) catch return;
+    if (list.items.len == 0) return;
+    log.info("registered routes ({d}):", .{list.items.len});
+    for (list.items) |route| {
+        if (route.static_dir) |dir| {
+            log.info("  {s:<6} {s:<28} -> static({s})", .{ @tagName(route.method), route.pattern, dir });
+        } else if (route.name) |name| {
+            log.info("  {s:<6} {s:<28} [{s}]", .{ @tagName(route.method), route.pattern, name });
+        } else {
+            log.info("  {s:<6} {s}", .{ @tagName(route.method), route.pattern });
+        }
+    }
+}
+
 fn logRequest(
     io: Io,
     color: bool,
@@ -742,11 +884,14 @@ fn logRequest(
     target: []const u8,
     version: std.http.Version,
     status: std.http.Status,
+    elapsed_ns: i96,
 ) void {
     var peer_buf: [64]u8 = undefined;
     const host = formatHost(&peer_buf, peer);
     var time_buf: [32]u8 = undefined;
     const timestamp = formatTimestamp(&time_buf, Io.Timestamp.now(io, .real).toSeconds());
+    var dur_buf: [32]u8 = undefined;
+    const dur = formatDuration(&dur_buf, elapsed_ns);
     const code = @backingInt(status);
 
     if (color) {
@@ -758,12 +903,12 @@ fn logRequest(
             "\x1b[36m"
         else
             "\x1b[32m";
-        log.info("{s} - - [{s}] \"{s}{t} {s} {t}\x1b[0m\" {s}{d}\x1b[0m -", .{
-            host, timestamp, ansi, method, target, version, ansi, code,
+        log.info("{s} - - [{s}] \"{s}{t} {s} {t}\x1b[0m\" {s}{d}\x1b[0m {s}", .{
+            host, timestamp, ansi, method, target, version, ansi, code, dur,
         });
     } else {
-        log.info("{s} - - [{s}] \"{t} {s} {t}\" {d} -", .{
-            host, timestamp, method, target, version, code,
+        log.info("{s} - - [{s}] \"{t} {s} {t}\" {d} {s}", .{
+            host, timestamp, method, target, version, code, dur,
         });
     }
 }
@@ -790,6 +935,15 @@ fn dispatch(
     req: *std.http.Server.Request,
     request: http.Request,
 ) !DispatchResult {
+    if (site.debug and std.mem.eql(u8, request.path, live_reload_path)) {
+        if (request.method == .GET) {
+            try respondLiveReload(io, req, site);
+            return .{ .status = .ok, .close = true };
+        }
+        try respondMethodNotAllowed(req, "GET");
+        return .{ .status = .method_not_allowed };
+    }
+
     const is_datastar = std.mem.eql(u8, request.path, datastar_path);
     const datastar_asset = if (is_datastar)
         datastar_bundle
@@ -811,10 +965,42 @@ fn dispatch(
         return .{ .status = .method_not_allowed };
     }
 
+    // Fast path for static files: match against the read-only route snapshot
+    // without leasing a Lua VM or decoding query/form fields.
+    if (site.has_static.load(.acquire) and (request.method == .GET or request.method == .HEAD)) {
+        var static_dir: ?[]const u8 = null;
+        var relative: ?[]const u8 = null;
+        var custom_not_found = false;
+        var custom_failure = false;
+        {
+            try site.static_lock.lockShared(io);
+            defer site.static_lock.unlockShared(io);
+            if (site.static_rev == site.revision.load(.acquire)) {
+                var static_params: router.Params = .empty;
+                const match = try site.static_router.findHandler(arena, request.path, request.method, &static_params);
+                if (match == .handler and match.handler == .static_dir) {
+                    static_dir = try arena.dupe(u8, match.handler.static_dir);
+                    relative = static_params.get("path");
+                    custom_not_found = site.static_custom_not_found;
+                    custom_failure = site.static_custom_failure;
+                }
+            }
+        }
+        if (static_dir) |directory| {
+            return serveStatic(io, arena, site, lua_sites, req, request, directory, relative.?, custom_not_found, custom_failure);
+        }
+    }
+
     const worker = try lua_sites.lease(io, site);
     var leased = true;
     defer if (leased) lua_sites.release(io, worker);
     try worker.refresh(site);
+
+    if (site.copyReloadError(io, arena)) |reload_err| {
+        try error_page.respond(req, request.path, worker.active.ctx.gpa, true, reload_err);
+        return .{ .status = .internal_server_error };
+    }
+
     const lua = &worker.active.lua;
     var params: router.Params = .empty;
     const match = try worker.active.router.findHandler(arena, request.path, request.method, &params);
@@ -841,6 +1027,16 @@ fn dispatch(
         },
     };
 
+    if (handler == .static_dir) {
+        const directory = try arena.dupe(u8, handler.static_dir);
+        const custom_not_found = worker.active.ctx.on_not_found != null;
+        const custom_failure = !site.debug and worker.active.ctx.on_internal_server_error != null;
+        const relative = params.get("path").?;
+        lua_sites.release(io, worker);
+        leased = false;
+        return serveStatic(io, arena, site, lua_sites, req, request, directory, relative, custom_not_found, custom_failure);
+    }
+
     const fields = request.decodeFields(arena) catch |err| switch (err) {
         error.InvalidEncoding, error.InvalidSignals => {
             try respondText(req, .bad_request, true);
@@ -849,42 +1045,19 @@ fn dispatch(
         else => return err,
     };
 
-    if (handler == .static_dir) {
-        const directory = try arena.dupe(u8, handler.static_dir);
-        const custom_not_found = worker.active.ctx.on_not_found != null;
-        const custom_failure = !site.debug and worker.active.ctx.on_internal_server_error != null;
-        // Route parameter keys belong to the VM's router. Keep just the value
-        // from the request arena before returning the VM to the pool.
-        const relative = params.get("path").?;
-        lua_sites.release(io, worker);
-        leased = false;
-        const status = try static_files.respond(io, arena, site.path, directory, relative, req, request);
-        if (status == .not_found or status == .internal_server_error) {
-            if (if (status == .not_found) custom_not_found else custom_failure) {
-                const error_worker = try lua_sites.lease(io, site);
-                defer lua_sites.release(io, error_worker);
-                try error_worker.refresh(site);
-                var static_params: router.Params = .empty;
-                try static_params.put(arena, "path", relative);
-                if (try respondCustomError(arena, error_worker.active, req, request, static_params, fields, status))
-                    return .{ .status = status };
-            }
-            try respondText(req, status, true);
-        }
-        return .{ .status = status };
-    }
+    var active_req: http.ActiveRequest = .{
+        .request = request,
+        .params = params,
+        .fields = fields,
+    };
+    worker.active.ctx.request_state.active = &active_req;
+    defer worker.active.ctx.request_state.active = null;
 
     const stack = lua.getTop();
     defer lua.pop(lua.getTop() - stack);
     const traceback = pushTraceback(lua, worker.active.ctx.traceback);
     _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(handler.lua));
-    request.pushLua(lua, params, fields) catch |err| switch (err) {
-        error.InvalidSignals => {
-            try respondText(req, .bad_request, true);
-            return .{ .status = .bad_request };
-        },
-        else => return err,
-    };
+    http.Request.pushLuaLazy(lua);
 
     lua.pcall(1, 1, traceback) catch {
         try io.checkCancel();
@@ -914,7 +1087,7 @@ fn dispatch(
         return .{ .status = .ok, .close = true };
     }
 
-    const response = http.Response.fromLua(lua, arena, request.path, .ok) catch |err| switch (err) {
+    var response = http.Response.fromLua(lua, arena, request.path, .ok) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             const message = try std.fmt.allocPrint(arena, "Invalid Twig handler response: {t}", .{err});
@@ -922,8 +1095,85 @@ fn dispatch(
             return .{ .status = .internal_server_error };
         },
     };
+    if (site.debug and request.method == .GET and request.getHeader("datastar-request") == null) {
+        response.body = try injectLiveReload(arena, response);
+    }
     try response.send(req);
     return .{ .status = response.status };
+}
+
+fn serveStatic(
+    io: Io,
+    arena: Allocator,
+    site: *Site,
+    lua_sites: *LuaPool,
+    req: *std.http.Server.Request,
+    request: http.Request,
+    directory: []const u8,
+    relative: []const u8,
+    custom_not_found: bool,
+    custom_failure: bool,
+) !DispatchResult {
+    const status = try static_files.respond(io, arena, site.path, directory, relative, req, request);
+    if (status == .not_found or status == .internal_server_error) {
+        if (if (status == .not_found) custom_not_found else custom_failure) {
+            const error_worker = try lua_sites.lease(io, site);
+            defer lua_sites.release(io, error_worker);
+            try error_worker.refresh(site);
+            var static_params: router.Params = .empty;
+            try static_params.put(arena, "path", relative);
+            if (try respondCustomError(arena, error_worker.active, req, request, static_params, null, status))
+                return .{ .status = status };
+        }
+        try respondText(req, status, true);
+    }
+    return .{ .status = status };
+}
+
+fn injectLiveReload(arena: Allocator, response: http.Response) ![]const u8 {
+    var is_html = false;
+    for (response.headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) {
+            is_html = std.ascii.startsWithIgnoreCase(header.value, "text/html");
+            break;
+        }
+    }
+    if (!is_html) return response.body;
+    if (std.mem.lastIndexOf(u8, response.body, "</body>")) |pos| {
+        return try std.mem.concat(arena, u8, &.{
+            response.body[0..pos],
+            error_page.live_reload_script,
+            response.body[pos..],
+        });
+    }
+    return response.body;
+}
+
+fn respondLiveReload(io: Io, req: *std.http.Server.Request, site: *const Site) Io.Cancelable!void {
+    var buffer: [512]u8 = undefined;
+    var body = req.respondStreaming(&buffer, .{ .respond_options = .{
+        .keep_alive = false,
+        .extra_headers = &stream_headers,
+    } }) catch return;
+
+    var current = site.revision.load(.acquire);
+    var msg_buf: [64]u8 = undefined;
+    const init_msg = std.fmt.bufPrint(&msg_buf, "retry: 500\ndata: {d}\n\n", .{current}) catch return;
+    body.writer.writeAll(init_msg) catch return;
+    body.writer.flush() catch return;
+    body.flush() catch return;
+
+    while (true) {
+        try io.sleep(.fromMilliseconds(150), .awake);
+        const next = site.revision.load(.acquire);
+        if (next != current) {
+            current = next;
+            const ev = std.fmt.bufPrint(&msg_buf, "event: reload\ndata: {d}\n\n", .{current}) catch return;
+            body.writer.writeAll(ev) catch return;
+            body.writer.flush() catch return;
+            body.flush() catch return;
+        }
+    }
 }
 
 fn respondHandlerError(
@@ -963,14 +1213,20 @@ fn respondCustomError(
     };
 
     const lua = &active.lua;
+    const prev_active = ctx.request_state.active;
+    var active_req: http.ActiveRequest = .{
+        .request = request,
+        .params = params,
+        .fields = fields,
+    };
+    ctx.request_state.active = &active_req;
+    defer ctx.request_state.active = prev_active;
+
     const stack = lua.getTop();
     defer lua.pop(lua.getTop() - stack);
     const traceback = pushTraceback(lua, ctx.traceback);
     _ = lua.rawGetI(zlua.REGISTRYINDEX, reference);
-    request.pushLua(lua, params, fields) catch |err| switch (err) {
-        error.InvalidSignals => return false,
-        else => return err,
-    };
+    http.Request.pushLuaLazy(lua);
     lua.pcall(1, 1, traceback) catch {
         try ctx.io.checkCancel();
         log.warn("Custom {d} handler failed: {s}", .{ @backingInt(status), luaErrorMessage(lua) });
@@ -1137,6 +1393,8 @@ const LuaContext = struct {
     on_internal_server_error: ?zlua.Idx = null,
     db_ctx: db.Context,
     render_state: lsx.lua_render.RenderState,
+    json_state: json.JsonState,
+    request_state: http.RequestState = .{},
     bhp_render_ref: zlua.Idx = 0,
     templates: std.StringHashMapUnmanaged(zlua.Idx) = .empty,
 
@@ -1151,6 +1409,7 @@ const LuaContext = struct {
         }
         self.templates.deinit(self.gpa);
         self.render_state.deinit();
+        self.json_state.deinit();
     }
 };
 
@@ -1256,7 +1515,7 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     db.pushModule(&lua, &ctx.db_ctx);
     lua.setField(twig, "db");
 
-    json.pushModule(&lua, &ctx.gpa);
+    json.pushModule(&lua, &ctx.json_state);
     lua.setField(twig, "json");
 
     json.pushNull(&lua);
@@ -1457,8 +1716,17 @@ fn loadTemplate(lua: *const zlua.State, ctx: *const LuaContext, relative: [:0]co
         return error.RenderFailed;
     };
 
-    const generated = lsx.transpileLSX(arena, source, filename) catch |err| {
-        _ = lua.pushfString("could not transpile LSX file '%s': %s", .{ relative.ptr, @errorName(err).ptr });
+    var diag: lsx.Diagnostics = .{};
+    const generated = lsx.transpileLSXWithOptions(arena, source, filename, .{
+        .diagnostics = &diag,
+        .fold_static = true,
+    }) catch |err| {
+        if (err == error.BadSyntax) {
+            const formatted = std.fmt.allocPrint(arena, "{f}", .{diag}) catch "LSX syntax error";
+            _ = lua.pushLString(formatted);
+        } else {
+            _ = lua.pushfString("could not transpile LSX file '%s': %s", .{ relative.ptr, @errorName(err).ptr });
+        }
         return error.RenderFailed;
     };
 
@@ -1475,6 +1743,9 @@ fn loadTemplate(lua: *const zlua.State, ctx: *const LuaContext, relative: [:0]co
     };
 
     lua.loadBuffer(generated, chunk_name) catch return error.RenderFailed;
+    // Evaluate the folded factory once to bind static `bhp.raw` chunks as
+    // upvalues and push the reusable template function onto the stack.
+    lua.pcall(0, 1, 0) catch return error.RenderFailed;
 }
 
 const not_found =

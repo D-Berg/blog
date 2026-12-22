@@ -218,7 +218,8 @@ fn luaDbExec(s: ?*zlua.LuaState) callconv(.c) c_int {
     const result = blk: {
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
-        const params = readParams(&lua, arena, 3) catch |err| {
+        var stack_params: [16]Value = undefined;
+        const params = readParams(&lua, arena, &stack_params, 3) catch |err| {
             _ = lua.pushfString("invalid database parameter: %s", .{@errorName(err).ptr});
             break :blk null;
         };
@@ -264,40 +265,56 @@ fn runQuery(lua: *const zlua.State, single: bool) c_int {
     const ok = blk: {
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
-        const params = readParams(lua, arena, 3) catch |err| {
+        var stack_params: [16]Value = undefined;
+        const params = readParams(lua, arena, &stack_params, 3) catch |err| {
             _ = lua.pushfString("invalid database parameter: %s", .{@errorName(err).ptr});
             break :blk false;
         };
         var err_msg: ?[]u8 = null;
-        const res = ud.conn.query(arena, sql, params, &err_msg) catch |err| {
-            if (err_msg) |msg| {
-                _ = lua.pushLString(msg);
-            } else {
-                _ = lua.pushfString("database query failed: %s", .{@errorName(err).ptr});
-            }
-            break :blk false;
-        };
+        switch (ud.conn) {
+            .sqlite => |*s| {
+                s.queryToLua(lua, arena, sql, params, single, &err_msg) catch |err| {
+                    if (err_msg) |msg| {
+                        _ = lua.pushLString(msg);
+                    } else {
+                        _ = lua.pushfString("database query failed: %s", .{@errorName(err).ptr});
+                    }
+                    break :blk false;
+                };
+                break :blk true;
+            },
+            .postgres => |*p| {
+                const res = p.query(arena, sql, params, &err_msg) catch |err| {
+                    if (err_msg) |msg| {
+                        _ = lua.pushLString(msg);
+                    } else {
+                        _ = lua.pushfString("database query failed: %s", .{@errorName(err).ptr});
+                    }
+                    break :blk false;
+                };
 
-        if (lua_checkstack(lua.inner, 8) == 0) {
-            _ = lua.pushString("out of Lua stack space");
-            break :blk false;
-        }
+                if (lua_checkstack(lua.inner, 8) == 0) {
+                    _ = lua.pushString("out of Lua stack space");
+                    break :blk false;
+                }
 
-        if (single) {
-            if (res.rows.len == 0) {
-                lua.pushNil();
-            } else {
-                pushRow(lua, res.columns, res.rows[0]);
-            }
-        } else {
-            lua.createTable(res.rows.len, 0);
-            const arr = lua.getTop();
-            for (res.rows, 1..) |row, idx| {
-                pushRow(lua, res.columns, row);
-                lua.rawSetI(arr, @intCast(idx));
-            }
+                if (single) {
+                    if (res.rows.len == 0) {
+                        lua.pushNil();
+                    } else {
+                        pushRow(lua, res.columns, res.rows[0]);
+                    }
+                } else {
+                    lua.createTable(res.rows.len, 0);
+                    const arr = lua.getTop();
+                    for (res.rows, 1..) |row, idx| {
+                        pushRow(lua, res.columns, row);
+                        lua.rawSetI(arr, @intCast(idx));
+                    }
+                }
+                break :blk true;
+            },
         }
-        break :blk true;
     };
 
     if (!ok) lua.@"error"();
@@ -347,31 +364,32 @@ fn execControl(lua: *const zlua.State, ud: *LuaDb, sql: []const u8) error{Contro
     };
 }
 
-fn readParams(lua: *const zlua.State, arena: Allocator, first_idx: i32) ![]Value {
+fn readParams(lua: *const zlua.State, arena: Allocator, stack_buf: []Value, first_idx: i32) ![]Value {
     const top = lua.getTop();
     if (top < first_idx) return &.{};
 
     // Single table argument: unpack array elements 1..#table.
+    // All string values remain rooted in the table on the Lua stack for the call.
     if (top == first_idx and lua.typeOf(first_idx) == .table) {
         const len = lua.rawLen(first_idx);
-        const params = try arena.alloc(Value, len);
+        const params = if (len <= stack_buf.len) stack_buf[0..len] else try arena.alloc(Value, len);
         for (0..len) |i| {
             _ = lua.rawGetI(first_idx, @intCast(i + 1));
             defer lua.pop(1);
-            params[i] = try readLuaValue(lua, arena, -1);
+            params[i] = try readLuaValue(lua, -1);
         }
         return params;
     }
 
     const count: usize = @intCast(top - first_idx + 1);
-    const params = try arena.alloc(Value, count);
+    const params = if (count <= stack_buf.len) stack_buf[0..count] else try arena.alloc(Value, count);
     for (0..count) |i| {
-        params[i] = try readLuaValue(lua, arena, first_idx + @as(i32, @intCast(i)));
+        params[i] = try readLuaValue(lua, first_idx + @as(i32, @intCast(i)));
     }
     return params;
 }
 
-fn readLuaValue(lua: *const zlua.State, arena: Allocator, idx: i32) !Value {
+fn readLuaValue(lua: *const zlua.State, idx: i32) !Value {
     return switch (lua.typeOf(idx)) {
         .nil => .null,
         .boolean => .{ .boolean = lua.toBoolean(idx) },
@@ -379,7 +397,7 @@ fn readLuaValue(lua: *const zlua.State, arena: Allocator, idx: i32) !Value {
             .{ .integer = lua.toInteger(idx) }
         else
             .{ .float = lua_tonumberx(lua.inner, idx, null) },
-        .string => .{ .text = try arena.dupe(u8, lua.toLString(idx)) },
+        .string => .{ .text = lua.toLString(idx) },
         .light_userdata => blk: {
             const ptr = lua.toUserdata(idx);
             if (ptr == @as(?*anyopaque, @ptrCast(&db_null_sentinel)) or ptr == json.nullPtr()) {

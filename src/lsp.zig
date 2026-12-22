@@ -26,7 +26,15 @@ const twig_root_items = [_]CompletionItem{
     .{ .label = "redirect", .kind = 3, .detail = "twig.redirect(location, status?): Twig.Response", .doc = "Build a redirect response with a Location header." },
     .{ .label = "error_handler", .kind = 3, .detail = "twig.error_handler(status, handler)", .doc = "Register a handler for a server-generated 404 or 500 response." },
     .{ .label = "static", .kind = 3, .detail = "twig.static(prefix, directory)", .doc = "Serve static files from a site-relative directory under a URL prefix." },
+    .{ .label = "json", .kind = 9, .detail = "Twig.Json", .doc = "JSON encoding/decoding (`twig.json(val, status?)`, `encode`, `decode`, `array`, `null`)." },
     .{ .label = "json_null", .kind = 21, .detail = "Twig.JsonNull", .doc = "Sentinel representing JSON `null` in decoded Datastar signals." },
+};
+
+const json_items = [_]CompletionItem{
+    .{ .label = "encode", .kind = 3, .detail = "twig.json.encode(value): string", .doc = "Encode a Lua value into a UTF-8 JSON string." },
+    .{ .label = "decode", .kind = 3, .detail = "twig.json.decode(text: string): any, string?", .doc = "Decode a JSON string into Lua values, returning `nil, err` on failure." },
+    .{ .label = "array", .kind = 3, .detail = "twig.json.array(items?: table): table", .doc = "Mark a Lua table so empty tables encode as `[]` instead of `{}`." },
+    .{ .label = "null", .kind = 21, .detail = "Twig.JsonNull", .doc = "Sentinel representing JSON `null`." },
 };
 
 const datastar_items = [_]CompletionItem{
@@ -524,16 +532,18 @@ fn handleDocUpdate(
     text: []const u8,
     version: i64,
 ) !void {
-    var err_offset: usize = 0;
     const lsx_diag: ?Diagnostic = blk: {
-        const gen = lsx.transpileLSXWithOffset(arena, text, uri, &err_offset) catch |err| {
-            const lc = offsetToLineCol(text, err_offset);
+        var transpile_diag: lsx.Diagnostics = .{};
+        const gen = lsx.transpileLSXWithOptions(arena, text, uri, .{ .diagnostics = &transpile_diag }) catch |err| {
             const msg = switch (err) {
-                error.BadSyntax => "LSX syntax error",
+                error.BadSyntax => arena.dupe(u8, if (transpile_diag.message.len != 0) transpile_diag.message else "LSX syntax error") catch "LSX syntax error",
                 error.OutOfMemory => "out of memory while parsing LSX",
-                else => @errorName(err),
             };
-            break :blk .{ .line = lc.line, .col = lc.col, .message = msg };
+            break :blk .{
+                .line = transpile_diag.getLine() -| 1,
+                .col = transpile_diag.getColumn() -| 1,
+                .message = msg,
+            };
         };
         _ = gen;
         break :blk null;
@@ -1143,15 +1153,13 @@ fn sendClientDiagnostics(arena: Allocator, shared: *Shared, uri: []const u8, dia
 }
 
 pub fn checkLsx(gpa: Allocator, arena: Allocator, filename: []const u8, source: []const u8) ?Diagnostic {
-    var err_offset: usize = 0;
-    const generated = lsx.transpileLSXWithOffset(arena, source, filename, &err_offset) catch |err| {
-        const lc = offsetToLineCol(source, err_offset);
+    var diag: lsx.Diagnostics = .{};
+    const generated = lsx.transpileLSXWithOptions(arena, source, filename, .{ .diagnostics = &diag }) catch |err| {
         const msg = switch (err) {
-            error.BadSyntax => "LSX syntax error",
+            error.BadSyntax => arena.dupe(u8, if (diag.message.len != 0) diag.message else "LSX syntax error") catch "LSX syntax error",
             error.OutOfMemory => "out of memory while parsing LSX",
-            else => @errorName(err),
         };
-        return .{ .line = lc.line, .col = lc.col, .message = msg };
+        return .{ .line = diag.getLine() -| 1, .col = diag.getColumn() -| 1, .message = msg };
     };
 
     var lua: zlua.State = .{ .gpa = gpa };
@@ -1232,6 +1240,8 @@ fn buildFallbackLuaCompletions(arena: Allocator, out: *std.ArrayList(u8), prefix
         for (db_items) |item| try appendCompletionItem(arena, out, &first, item);
     } else if (endsWithIdentifierChain(prefix_slice, "twig.log.")) {
         for (log_items) |item| try appendCompletionItem(arena, out, &first, item);
+    } else if (endsWithIdentifierChain(prefix_slice, "twig.json.")) {
+        for (json_items) |item| try appendCompletionItem(arena, out, &first, item);
     } else if (endsWithIdentifierChain(prefix_slice, "twig.")) {
         for (twig_root_items) |item| try appendCompletionItem(arena, out, &first, item);
     }
@@ -1352,6 +1362,9 @@ fn findHoverItem(word: []const u8) ?CompletionItem {
     } else if (std.mem.startsWith(u8, word, "twig.log.")) {
         const sub = word["twig.log.".len..];
         for (log_items) |it| if (std.mem.eql(u8, it.label, sub)) return it;
+    } else if (std.mem.startsWith(u8, word, "twig.json.")) {
+        const sub = word["twig.json.".len..];
+        for (json_items) |it| if (std.mem.eql(u8, it.label, sub)) return it;
     } else if (std.mem.startsWith(u8, word, "twig.")) {
         const sub = word["twig.".len..];
         for (twig_root_items) |it| if (std.mem.eql(u8, it.label, sub)) return it;

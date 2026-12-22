@@ -5,6 +5,7 @@ const build_options = @import("build_options");
 const zalloc = @import("zalloc");
 const server = @import("server.zig");
 const lsp = @import("lsp.zig");
+const site_init = @import("init.zig");
 
 const log = std.log.scoped(.server);
 const twig_types = @embedFile("twig.d.lua");
@@ -27,12 +28,13 @@ pub fn main(init: std.process.Init) !void {
     var path: ?[]const u8 = null;
     var options: server.ListenOptions = .{};
     var run_tests = false;
+    var run_init = false;
     var parse_options = true;
     while (args_it.next()) |arg| {
         if (parse_options and std.mem.eql(u8, arg, "--")) {
             parse_options = false;
-        } else if (parse_options and std.mem.eql(u8, arg, "--watch")) {
-            options.watch = true;
+        } else if (parse_options and !run_init and path == null and std.mem.eql(u8, arg, "init")) {
+            run_init = true;
         } else if (parse_options and std.mem.eql(u8, arg, "--debug")) {
             options.debug = true;
         } else if (parse_options and std.mem.eql(u8, arg, "--test")) {
@@ -71,16 +73,18 @@ pub fn main(init: std.process.Init) !void {
     zalloc.allocator = gpa;
     zalloc.io = io;
 
+    if (run_init) return site_init.run(io, gpa, path orelse ".");
     if (run_tests) return server.runTests(io, gpa, arena, path orelse ".");
     log.info("version: {s}", .{build_options.version});
     try server.listen(io, gpa, arena, path orelse ".", options);
 }
 
-const usage = "Usage: twig [--watch] [--debug] [--test] [--types] [--lsp] [--version] [site-directory]";
+const usage = "Usage: twig [init [dir]] | [--debug] [--test] [--types] [--lsp] [--version] [site-directory]";
 
 test "all" {
     std.testing.refAllDecls(@This());
     _ = @import("watch.zig");
     _ = @import("db.zig");
     _ = @import("lsp.zig");
+    _ = @import("init.zig");
 }

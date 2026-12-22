@@ -3,6 +3,7 @@ const zlua = @import("zlua");
 const Allocator = std.mem.Allocator;
 
 const max_depth = 32;
+const retain_buf_limit = 256 * 1024;
 const EncodeError = std.json.Stringify.Error || error{
     InvalidTable,
     InvalidUtf8,
@@ -24,6 +25,19 @@ extern fn lua_setmetatable(state: *zlua.LuaState, index: c_int) c_int;
 extern fn lua_topointer(state: *zlua.LuaState, index: c_int) ?*const anyopaque;
 extern fn lua_tonumberx(state: *zlua.LuaState, index: c_int, valid: ?*c_int) zlua.LuaNumber;
 
+pub const JsonState = struct {
+    gpa: Allocator,
+    buf: std.ArrayList(u8) = .empty,
+
+    pub fn init(gpa: Allocator) JsonState {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *JsonState) void {
+        self.buf.deinit(self.gpa);
+    }
+};
+
 pub fn pushNull(lua: *const zlua.State) void {
     lua.pushLightUserdata(&null_sentinel);
 }
@@ -37,7 +51,7 @@ pub fn checkStack(lua: *const zlua.State) !void {
     if (lua_checkstack(lua.inner, 2 * max_depth + 16) == 0) return error.OutOfMemory;
 }
 
-pub fn pushModule(lua: *const zlua.State, gpa: *const Allocator) void {
+pub fn pushModule(lua: *const zlua.State, state: *JsonState) void {
     // Weak keys preserve array identity without changing a table's metatable.
     if (lua_rawgetp(lua.inner, zlua.REGISTRYINDEX, &arrays_key) == @backingInt(zlua.Type.nil)) {
         lua.pop(1);
@@ -52,10 +66,10 @@ pub fn pushModule(lua: *const zlua.State, gpa: *const Allocator) void {
     }
 
     lua.createTable(0, 4);
-    lua.pushLightUserdata(@constCast(gpa));
+    lua.pushLightUserdata(state);
     lua.pushCClosure(encode, 1);
     lua.setField(-2, "encode");
-    lua.pushLightUserdata(@constCast(gpa));
+    lua.pushLightUserdata(state);
     lua.pushCClosure(decode, 1);
     lua.setField(-2, "decode");
     lua.pushCFunction(array);
@@ -64,14 +78,14 @@ pub fn pushModule(lua: *const zlua.State, gpa: *const Allocator) void {
     lua.setField(-2, "null");
 
     lua.createTable(0, 1);
-    lua.pushLightUserdata(@constCast(gpa));
+    lua.pushLightUserdata(state);
     lua.pushCClosure(response, 1);
     lua.setField(-2, "__call");
     _ = lua_setmetatable(lua.inner, -2);
 }
 
-fn allocator(lua: *const zlua.State) Allocator {
-    return (lua.toUserdataT(Allocator, lua.upvalueIndex(1)) catch unreachable).*;
+fn jsonState(lua: *const zlua.State) *JsonState {
+    return lua.toUserdataT(JsonState, lua.upvalueIndex(1)) catch unreachable;
 }
 
 fn array(s: ?*zlua.LuaState) callconv(.c) c_int {
@@ -106,7 +120,7 @@ fn isMarkedArray(lua: *const zlua.State, index: zlua.Idx) bool {
 fn encode(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
     if (lua.getTop() == 0) lua.Lerror("twig.json.encode expects a value", .{});
-    pushEncoded(&lua, allocator(&lua), 1) catch |err| raiseEncodeError(&lua, err);
+    pushEncoded(&lua, jsonState(&lua), 1) catch |err| raiseEncodeError(&lua, err);
     return 1;
 }
 
@@ -119,7 +133,7 @@ fn response(s: ?*zlua.LuaState) callconv(.c) c_int {
 
     lua.createTable(0, 3);
     const result = lua.getTop();
-    pushEncoded(&lua, allocator(&lua), 2) catch |err| raiseEncodeError(&lua, err);
+    pushEncoded(&lua, jsonState(&lua), 2) catch |err| raiseEncodeError(&lua, err);
     lua.setField(result, "body");
     lua.pushInteger(status);
     lua.setField(result, "status");
@@ -130,16 +144,24 @@ fn response(s: ?*zlua.LuaState) callconv(.c) c_int {
     return 1;
 }
 
-fn pushEncoded(lua: *const zlua.State, gpa: Allocator, index: zlua.Idx) !void {
+fn pushEncoded(lua: *const zlua.State, state: *JsonState, index: zlua.Idx) !void {
     try checkStack(lua);
-    var output: std.Io.Writer.Allocating = .init(gpa);
-    defer output.deinit();
+    const start = state.buf.items.len;
+    var output: std.Io.Writer.Allocating = .fromArrayList(state.gpa, &state.buf);
+    defer {
+        state.buf = output.toArrayList();
+        if (start == 0 and state.buf.capacity > retain_buf_limit) {
+            state.buf.clearAndFree(state.gpa);
+        } else {
+            state.buf.shrinkRetainingCapacity(start);
+        }
+    }
     var stringify: std.json.Stringify = .{ .writer = &output.writer };
     var ancestors: [max_depth]*const anyopaque = undefined;
     const top = lua.getTop();
     errdefer lua.pop(lua.getTop() - top);
     try writeValue(lua, &stringify, index, &ancestors, 0);
-    _ = lua.pushLString(output.written());
+    _ = lua.pushLString(output.written()[start..]);
 }
 
 fn raiseEncodeError(lua: *const zlua.State, err: anyerror) noreturn {
@@ -252,7 +274,7 @@ fn writeTable(
 fn decode(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
     const source = lua.checkLString(1);
-    decodeToLua(&lua, allocator(&lua), source) catch |err| {
+    decodeToLua(&lua, jsonState(&lua).gpa, source) catch |err| {
         lua.pushNil();
         _ = lua.pushLString(switch (err) {
             error.OutOfMemory => "could not allocate decoded JSON",
@@ -319,7 +341,9 @@ test "Lua JSON API preserves null, arrays, integers, and binary-safe strings" {
     try lua.new(0);
     defer lua.close();
     lua.openLibs();
-    pushModule(&lua, &gpa);
+    var state = JsonState.init(gpa);
+    defer state.deinit();
+    pushModule(&lua, &state);
     lua.setGlobal("json");
 
     try lua.loadBuffer(
@@ -345,7 +369,9 @@ test "Lua JSON API rejects cycles, sparse arrays, invalid text, and non-finite n
     try lua.new(0);
     defer lua.close();
     lua.openLibs();
-    pushModule(&lua, &gpa);
+    var state = JsonState.init(gpa);
+    defer state.deinit();
+    pushModule(&lua, &state);
     lua.setGlobal("json");
 
     try lua.loadBuffer(

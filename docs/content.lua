@@ -26,7 +26,7 @@ M.pages = {
                             "LSX templates that embed HTML tags inside Lua expressions with automatic text and attribute escaping.",
                             "Static directory serving via `twig.static`, plus preloaded `etlua` if you prefer ERB-style templates.",
                             "Bundled Datastar v1.0.5 client delivery, signal decoding, and Server-Sent Events streaming.",
-                            "File watching (`--watch`) and browser Lua tracebacks (`--debug`) during development.",
+                            "Automatic hot reload on file changes, plus live browser reload and Rust-style diagnostics (`--debug`) during development.",
                         },
                     },
                 },
@@ -85,7 +85,7 @@ return <><!DOCTYPE html>
                     {
                         kind = "code",
                         lang = "sh",
-                        code = [[zig build run -- --watch path/to/site
+                        code = [[zig build run -- path/to/site
 # In another terminal
 curl -i http://127.0.0.1:8000/
 curl -i http://127.0.0.1:8000/items/first]],
@@ -107,7 +107,7 @@ curl -i http://127.0.0.1:8000/items/first]],
                             {
                                 title = "CLI and configuration",
                                 href = "/configuration",
-                                desc = "Command-line flags, `config.lua` fields, watch mode, debug mode, and the worker model.",
+                                desc = "Command-line flags, `config.lua` fields, hot reload, debug mode, and the worker model.",
                             },
                             {
                                 title = "Routing",
@@ -305,7 +305,7 @@ return <><!DOCTYPE html>
         path = "/configuration",
         group = "Start",
         title = "CLI and configuration",
-        summary = "Command-line options, config.lua settings, watch mode, debug error pages, and the worker model.",
+        summary = "Command-line options, config.lua settings, hot reload, debug error pages, and the worker model.",
         sections = {
             {
                 id = "cli",
@@ -314,15 +314,15 @@ return <><!DOCTYPE html>
                     {
                         kind = "code",
                         lang = "sh",
-                        code = [[twig [--watch] [--debug] [--test] [--types] [--version] [site-directory]
-zig build run -- [--watch] [--debug] [--test] [--types] [--version] [site-directory]],
+                        code = [=[twig [init [dir]] | [--debug] [--test] [--types] [--lsp] [--version] [site-directory]
+zig build run -- [init [dir]] | [--debug] [--test] [--types] [--lsp] [--version] [site-directory]]=],
                     },
                     {
                         kind = "table",
                         headers = { "Argument", "Behavior" },
                         rows = {
-                            { "`--watch`", "Scans the site directory every 250 ms and reloads workers on file changes." },
-                            { "`--debug`", "Enables `--watch`, logs HTTP requests, enables `twig.log.debug`, and shows a read-only Lua stack traceback in the browser on HTTP 500 errors." },
+                            { "`init [dir]`", "Scaffolds a starter site (`main.lua`, `config.lua`, `templates/`, `static/`, `.luarc.json`, `types/twig.d.lua`) and exits." },
+                            { "`--debug`", "Enables live browser reload, logs HTTP requests with durations, prints registered routes, enables `twig.log.debug`, and shows formatted diagnostics in the browser on HTTP 500 errors." },
                             { "`--test`", "Runs the site's `test.lua` with an in-memory HTTP client and exits." },
                             { "`--types`", "Prints the embedded `twig.d.lua` LuaLS type definitions to stdout and exits." },
                             { "`-v`, `--version`", "Prints the version string and exits." },
@@ -367,12 +367,12 @@ zig build run -- [--watch] [--debug] [--test] [--types] [--version] [site-direct
                 },
             },
             {
-                id = "watch-and-debug",
-                title = "Watch and debug modes",
+                id = "hot-reload-and-debug",
+                title = "Hot reload and debug mode",
                 blocks = {
                     {
                         kind = "p",
-                        text = "With `--watch`, a background task snapshots file metadata (inode, kind, size, mtime, ctime) across the site directory every 250 ms, including subdirectories. It skips `.git` directories and does not follow symlinks.",
+                        text = "A background task always snapshots file metadata (inode, kind, size, mtime, ctime) across the site directory every 250 ms, including subdirectories. It skips `.git` directories and SQLite database/WAL/SHM/journal files, and does not follow symlinks.",
                     },
                     {
                         kind = "p",
@@ -395,7 +395,7 @@ zig build run -- [--watch] [--debug] [--test] [--types] [--version] [site-direct
                     {
                         kind = "note",
                         title = "Per-state data",
-                        text = "Lua tables and module-level variables belong to their Lua state and reset on `--watch` reloads. Use shared storage for data that concurrent requests must see.",
+                        text = "Lua tables and module-level variables belong to their Lua state and reset on file-change reloads. Use shared storage for data that concurrent requests must see.",
                     },
                     {
                         kind = "p",
@@ -1244,7 +1244,7 @@ local pg = twig.db.open("postgres://user:password@127.0.0.1:5432/mydb")]],
                     {
                         kind = "note",
                         title = "Connection lifecycle",
-                        text = "Every `Twig.Db` handle implements `__gc` and Lua's `__close` metamethod, so connections close automatically on `--watch` reloads, shutdown, leaving a `<close>` block, or explicit `db:close()`.",
+                        text = "Every `Twig.Db` handle implements `__gc` and Lua's `__close` metamethod, so connections close automatically on file-change reloads, shutdown, leaving a `<close>` block, or explicit `db:close()`.",
                     },
                 },
             },
@@ -1263,7 +1263,7 @@ local pg = twig.db.open("postgres://user:password@127.0.0.1:5432/mydb")]],
                             { "Top-level `main.lua` with file-backed SQLite", "Safe (recommended)", "Each worker opens its own handle to the same database file with WAL mode and a 5-second busy timeout. Run idempotent schema setup (`CREATE TABLE IF NOT EXISTS ...`) once at top level." },
                             { "Inside a route handler with `local db <close> = twig.db.open(...)`", "Safe", "Closes deterministically when the handler returns or errors. Recommended for PostgreSQL when you want to avoid keeping up to `4 * cpu_count` persistent connections open, or to recover cleanly across database restarts." },
                             { "Top-level `main.lua` with PostgreSQL", "Use with care", "Opens up to `4 * cpu_count` persistent TCP connections (one per initialized Lua state). Ensure PostgreSQL `max_connections` (or a pooler such as PgBouncer) allows this, and note that a dropped top-level connection is not auto-reconnected." },
-                            { "Top-level `main.lua` with SQLite `:memory:`", "Unsafe for shared state", "Each worker gets its own separate in-memory database. Writes on one worker are invisible to other workers, and `--watch` reloads wipe all `:memory:` databases. Use `:memory:` only for isolated per-request scratch queries or tests." },
+                            { "Top-level `main.lua` with SQLite `:memory:`", "Unsafe for shared state", "Each worker gets its own separate in-memory database. Writes on one worker are invisible to other workers, and file-change reloads wipe all `:memory:` databases. Use `:memory:` only for isolated per-request scratch queries or tests." },
                             { "Inside a route handler without `<close>` or `db:close()`", "Unsafe under load", "Leaves handles open until Lua garbage collection runs, which can exhaust file descriptors or PostgreSQL `max_connections` under concurrency." },
                             { "Inside an `.lsx` template", "Avoid", "Keep database opens and queries in `main.lua` or Lua modules and pass prepared data in `props` to `twig.render()`, so templates stay pure and DB errors fail before rendering." },
                             { "Holding a transaction across `patch(..., delay_ms)` in a Datastar stream", "Unsafe", "Sleeping inside `db:transaction()` holds a SQLite write lock (causing other workers to hit busy timeouts) or pins a PostgreSQL transaction open. Run short queries/transactions between patches instead." },

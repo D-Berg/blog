@@ -36,9 +36,9 @@ For a site in a separate workspace, export the embedded definitions with `twig -
 Run each demo in its own terminal.
 
 ```sh
-zig build run -- --watch examples/field-journal
-zig build run -- --watch examples/common-kiln
-zig build run -- --watch examples/interline
+zig build run -- examples/field-journal
+zig build run -- examples/common-kiln
+zig build run -- examples/interline
 zig build run -- --debug examples/flask_routing
 zig build run -- --debug examples/flask_templates
 zig build run -- examples/json-api
@@ -125,11 +125,11 @@ Use `twig.json.encode(value)` when you only need JSON text. `twig.json.null` is 
 
 LSX escapes interpolated strings in text and quoted HTML attributes. Pass trusted markup to `twig.raw(html)` when you want to insert it as a child, including markup returned by another `twig.render` call. Use trusted values for executable attributes, script and style content, and URL schemes.
 
-Twig keeps up to 256 compiled templates per Lua state. With `--watch` or `--debug`, a site reload clears that state's cache. Restart a server running without file watching to load template edits.
+Twig keeps up to 256 compiled templates per Lua state. A site reload clears that state's cache automatically when files change.
 
 ## Debug request errors
 
-`--debug` enables file watching and shows a read-only Lua traceback in the browser when a handler or LSX template fails. Try `/error` in the routing demo or `/template-error` in the templates demo. Twig returns HTTP 500 and continues serving requests. With debug mode off, Twig logs the error and serves the site's custom 500 response or its generic 500 page. Failures after a response stream starts also go to the server log. [Flask debugging guide](https://flask.palletsprojects.com/en/stable/debugging/)
+`--debug` shows a read-only diagnostic page (with Rust-style LSX error snippets and Lua tracebacks) in the browser when a handler, template, or `main.lua` reload fails, enables browser live reload, logs HTTP requests with durations, and prints registered routes on startup. Try `/error` in the routing demo or `/template-error` in the templates demo. Twig returns HTTP 500 and continues serving requests. With debug mode off, Twig logs the error and serves the site's custom 500 response or its generic 500 page. Failures after a response stream starts also go to the server log. [Flask debugging guide](https://flask.palletsprojects.com/en/stable/debugging/)
 
 ## Datastar
 
@@ -155,13 +155,13 @@ In Interline, choose **Ridge**, open **Summit Falls**, and track the train. Clic
 
 The simulation returns `twig.datastar.stream(function(patch) ... end)` from a route. Each `patch(html)` call flushes an SSE event. Pass a second argument for a delay in milliseconds before sending that patch. Twig closes the stream when the callback returns. While a stream is open it occupies one worker. By default, streams can use up to a quarter of the workers. Set `max_streams` in `config.lua` to change that limit. Twig keeps at least one worker available for ordinary requests and returns `503` with `Retry-After` when the stream limit is reached. [Datastar SSE reference](https://data-star.dev/reference/sse_events)
 
-## Watch files during development
+## Hot reload on file changes
 
 ```sh
-zig build run -- --watch examples/simple
+zig build run -- examples/simple
 ```
 
-On Linux and macOS, `--watch` scans the site directory every 250 ms, including nested directories. It detects edits, additions, replacements, and deletions. It skips `.git` directories and does not follow symlinks inside the site. Each Lua state reloads its routes the next time it handles a request and keeps its previous state if loading or running `main.lua` fails. Refresh the browser to see changes. Restart the server after changing settings in `config.lua`.
+Twig always scans the site directory every 250 ms, including nested directories, detecting edits, additions, replacements, and deletions. It skips `.git` directories and SQLite database/WAL/SHM/journal files, and does not follow symlinks inside the site. Each Lua state reloads its routes the next time it handles a request and keeps its previous state if loading or running `main.lua` fails. With `--debug`, open browser tabs reload automatically and `main.lua` reload errors are shown in the browser. Restart the server after changing settings in `config.lua`.
 
 ## Connection timeouts and shutdown
 

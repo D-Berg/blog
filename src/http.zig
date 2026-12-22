@@ -9,14 +9,84 @@ const json = @import("json.zig");
 const ServerRequest = std.http.Server.Request;
 const Header = std.http.Header;
 const max_body_size = 1024 * 1024;
+var request_mt_key: u8 = 0;
+
 extern fn lua_rawget(state: *zlua.LuaState, index: c_int) c_int;
+extern fn lua_rawset(state: *zlua.LuaState, index: c_int) void;
+extern fn lua_rawgetp(state: *zlua.LuaState, index: c_int, key: *const anyopaque) c_int;
+extern fn lua_rawsetp(state: *zlua.LuaState, index: c_int, key: *const anyopaque) void;
+extern fn lua_setmetatable(state: *zlua.LuaState, index: c_int) c_int;
 extern fn lua_next(state: *zlua.LuaState, index: c_int) c_int;
+
+pub const ActiveRequest = struct {
+    request: Request,
+    params: router.Params,
+    fields: Request.DecodedFields,
+};
+
+pub const RequestState = struct {
+    active: ?*const ActiveRequest = null,
+};
+
+pub fn installRequestMetatable(lua: *const zlua.State, state: *RequestState) void {
+    lua.createTable(0, 1);
+    lua.pushLightUserdata(state);
+    lua.pushCClosure(requestIndex, 1);
+    lua.setField(-2, "__index");
+    lua_rawsetp(lua.inner, zlua.REGISTRYINDEX, &request_mt_key);
+}
+
+fn requestIndex(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const state = lua.toUserdataT(RequestState, lua.upvalueIndex(1)) catch return 0;
+    const active = state.active orelse return 0;
+    if (lua.typeOf(2) != .string) {
+        lua.pushNil();
+        return 1;
+    }
+    const key = lua.toLString(2);
+    if (std.mem.eql(u8, key, "method")) {
+        _ = lua.pushLString(@tagName(active.request.method));
+    } else if (std.mem.eql(u8, key, "path")) {
+        _ = lua.pushLString(active.request.path);
+    } else if (std.mem.eql(u8, key, "body")) {
+        _ = lua.pushLString(active.request.body);
+    } else if (std.mem.eql(u8, key, "params")) {
+        pushFields(&lua, active.params);
+    } else if (std.mem.eql(u8, key, "query")) {
+        pushFields(&lua, active.fields.query);
+    } else if (std.mem.eql(u8, key, "form")) {
+        pushFields(&lua, active.fields.form);
+    } else if (std.mem.eql(u8, key, "headers")) {
+        pushHeaders(&lua, active.request);
+    } else if (std.mem.eql(u8, key, "signals")) {
+        if (active.fields.signals) |value| {
+            json.checkStack(&lua) catch lua.Lerror("out of memory", .{});
+            json.pushValue(&lua, value, 0) catch lua.Lerror("invalid Datastar signals", .{});
+        } else {
+            lua.pushNil();
+            return 1;
+        }
+    } else {
+        lua.pushNil();
+        return 1;
+    }
+    // Cache resolved field on the request table so repeated accesses bypass __index.
+    lua.pushValue(2);
+    lua.pushValue(-2);
+    lua_rawset(lua.inner, 1);
+    return 1;
+}
 
 pub const Request = struct {
     method: std.http.Method,
     path: []const u8,
     raw_query: []const u8,
-    headers: []const Header,
+    /// When `headers_owned` is false (no request body), headers are iterated
+    /// lazily from `head_buffer` without eager allocation/lowercasing.
+    headers: []const Header = &.{},
+    head_buffer: []const u8 = "",
+    headers_owned: bool = true,
     content_type: []const u8,
     body: []const u8,
 
@@ -29,6 +99,22 @@ pub const Request = struct {
         if (length > max_body_size) return error.StreamTooLong;
         const has_body = length != 0 or req.head.transfer_encoding != .none;
         if (req.head.method == .HEAD and has_body) return error.InvalidBody;
+
+        if (!has_body) {
+            req.head.content_length = null;
+            const target = req.head.target;
+            const path, const query = std.mem.cutScalar(u8, target, '?') orelse .{ target, "" };
+            return .{
+                .method = req.head.method,
+                .path = path,
+                .raw_query = query,
+                .headers = &.{},
+                .head_buffer = req.head_buffer,
+                .headers_owned = false,
+                .content_type = req.head.content_type orelse "",
+                .body = "",
+            };
+        }
 
         // Zig's body reader invalidates the request head's string slices.
         const target = try arena.dupe(u8, req.head.target);
@@ -43,39 +129,62 @@ pub const Request = struct {
             });
         }
 
-        const body = if (!has_body)
-            ""
-        else if (socket_deadline)
+        const body = if (socket_deadline)
             try collectBody(arena, req)
         else
             try readBody(io, arena, req);
-        if (!has_body) req.head.content_length = null;
         return .{
             .method = req.head.method,
             .path = path,
             .raw_query = query,
             .headers = headers.items,
+            .head_buffer = "",
+            .headers_owned = true,
             .content_type = content_type,
             .body = body,
         };
     }
 
+    pub fn getHeader(self: Request, lower_name: []const u8) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        if (self.headers_owned) {
+            for (self.headers) |header| {
+                if (std.mem.eql(u8, header.name, lower_name)) found = header.value;
+            }
+            return found;
+        }
+        var iter = std.http.HeaderIterator.init(self.head_buffer);
+        while (iter.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, lower_name)) found = header.value;
+        }
+        return found;
+    }
+
     pub const DecodedFields = struct {
-        query: Fields,
-        form: Fields,
-        signals: ?std.json.Value,
+        query: Fields = .empty,
+        form: Fields = .empty,
+        signals: ?std.json.Value = null,
     };
 
     pub fn decodeFields(self: Request, arena: Allocator) !DecodedFields {
-        const query = try parseFields(arena, self.raw_query);
+        const query = if (self.raw_query.len != 0) try parseFields(arena, self.raw_query) else Fields.empty;
         return .{
             .query = query,
-            .form = if (isMediaType(self.content_type, "application/x-www-form-urlencoded"))
+            .form = if (self.body.len != 0 and isMediaType(self.content_type, "application/x-www-form-urlencoded"))
                 try parseFields(arena, self.body)
             else
                 Fields.empty,
             .signals = try self.datastarSignals(arena, query),
         };
+    }
+
+    /// Pushes a lightweight lazy `request` table backed by `Twig.Request`'s
+    /// `__index` metamethod so handlers that ignore headers/query/form pay zero
+    /// Lua table and string allocation cost.
+    pub fn pushLuaLazy(lua: *const zlua.State) void {
+        lua.createTable(0, 0);
+        _ = lua_rawgetp(lua.inner, zlua.REGISTRYINDEX, &request_mt_key);
+        _ = lua_setmetatable(lua.inner, -2);
     }
 
     pub fn pushLua(self: Request, lua: *const zlua.State, params: router.Params, fields: DecodedFields) !void {
@@ -94,10 +203,7 @@ pub const Request = struct {
         lua.setField(request, "query");
         pushFields(lua, fields.form);
         lua.setField(request, "form");
-
-        lua.createTable(0, self.headers.len);
-        const headers = lua.getTop();
-        for (self.headers) |header| pushField(lua, headers, header.name, header.value);
+        pushHeaders(lua, self);
         lua.setField(request, "headers");
 
         if (fields.signals) |value| {
@@ -107,13 +213,8 @@ pub const Request = struct {
     }
 
     fn datastarSignals(self: Request, arena: Allocator, query: Fields) !?std.json.Value {
-        var is_datastar = false;
-        for (self.headers) |header| {
-            if (std.mem.eql(u8, header.name, "datastar-request")) {
-                is_datastar = std.ascii.eqlIgnoreCase(header.value, "true");
-            }
-        }
-        if (!is_datastar) return null;
+        const ds = self.getHeader("datastar-request") orelse return null;
+        if (!std.ascii.eqlIgnoreCase(ds, "true")) return null;
 
         const encoded = switch (self.method) {
             .GET, .HEAD, .DELETE => query.get("datastar") orelse return .{ .object = .{} },
@@ -130,6 +231,31 @@ pub const Request = struct {
         return result;
     }
 };
+
+fn pushHeaders(lua: *const zlua.State, req: Request) void {
+    if (req.headers_owned) {
+        lua.createTable(0, req.headers.len);
+        const headers = lua.getTop();
+        for (req.headers) |header| pushField(lua, headers, header.name, header.value);
+        return;
+    }
+    lua.createTable(0, 8);
+    const headers = lua.getTop();
+    var iter = std.http.HeaderIterator.init(req.head_buffer);
+    var lower_buf: [128]u8 = undefined;
+    while (iter.next()) |header| {
+        if (header.name.len <= lower_buf.len) {
+            for (header.name, 0..) |b, i| lower_buf[i] = std.ascii.toLower(b);
+            pushField(lua, headers, lower_buf[0..header.name.len], header.value);
+        } else {
+            // Very long header name fallback: push lowercase via Lua stack buffer.
+            var stack_lower: [1024]u8 = undefined;
+            const n = @min(header.name.len, stack_lower.len);
+            for (header.name[0..n], 0..) |b, i| stack_lower[i] = std.ascii.toLower(b);
+            pushField(lua, headers, stack_lower[0..n], header.value);
+        }
+    }
+}
 
 const ReadBodyError = ServerRequest.ExpectContinueError || Io.Reader.LimitedAllocError;
 
@@ -201,7 +327,7 @@ fn decodeField(arena: Allocator, encoded: []const u8) ![]const u8 {
 fn pushField(lua: *const zlua.State, table: zlua.Idx, key: []const u8, value: []const u8) void {
     _ = lua.pushLString(key);
     _ = lua.pushLString(value);
-    lua.setTable(table);
+    lua_rawset(lua.inner, table);
 }
 
 fn pushFields(lua: *const zlua.State, fields: Fields) void {
@@ -216,11 +342,21 @@ const managed_headers = std.StaticStringMap(void).initComptime(.{
     .{ "trailer", {} },    .{ "upgrade", {} },        .{ "keep-alive", {} },
 });
 
+fn isManagedHeader(name: []const u8) bool {
+    var lower_buf: [32]u8 = undefined;
+    if (name.len > lower_buf.len) return false;
+    for (name, 0..) |b, i| lower_buf[i] = std.ascii.toLower(b);
+    return managed_headers.has(lower_buf[0..name.len]);
+}
+
 pub const Response = struct {
     status: std.http.Status = .ok,
     body: []const u8 = "",
     headers: []const Header,
 
+    /// Reads the Lua response at top of stack. Note: may leave the response
+    /// `body` string pinned on the Lua stack to avoid copying it into `arena`;
+    /// callers should restore the stack top after `Response.send`.
     pub fn fromLua(lua: *const zlua.State, arena: Allocator, path: []const u8, default_status: std.http.Status) !Response {
         var status = default_status;
         var body: []const u8 = "";
@@ -243,11 +379,11 @@ pub const Response = struct {
 
                 rawField(lua, response, "body");
                 switch (lua.typeOf(-1)) {
-                    .nil => {},
-                    .string, .number => body = try arena.dupe(u8, lua.toLString(-1)),
+                    .nil => lua.pop(1),
+                    // Keep the body string pinned on the Lua stack until send() finishes!
+                    .string, .number => body = lua.toLString(-1),
                     else => return error.InvalidResponseBody,
                 }
-                lua.pop(1);
 
                 rawField(lua, response, "headers");
                 if (lua.typeOf(-1) == .table) {
@@ -257,7 +393,7 @@ pub const Response = struct {
                         if (lua.typeOf(-2) != .string) return error.InvalidResponseHeader;
                         const name = lua.toLString(-2);
                         if (!validHeaderName(name)) return error.InvalidResponseHeader;
-                        if (managed_headers.has(try std.ascii.allocLowerString(arena, name))) return error.InvalidResponseHeader;
+                        if (isManagedHeader(name)) return error.InvalidResponseHeader;
                         const first = headers.items.len;
                         switch (lua.typeOf(-1)) {
                             .string => try appendHeader(arena, &headers, name, lua.toLString(-1)),

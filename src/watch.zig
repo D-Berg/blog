@@ -114,6 +114,17 @@ const Signature = struct {
     ctime: Io.Timestamp,
 
     fn fromStat(stat: Io.File.Stat) Signature {
+        if (stat.kind == .directory) {
+            // Directory mtime/ctime changes when ignored files (.git, SQLite WAL/SHM)
+            // are created or removed; real additions/deletions appear as child entries.
+            return .{
+                .inode = stat.inode,
+                .kind = stat.kind,
+                .size = 0,
+                .mtime = .{ .nanoseconds = 0 },
+                .ctime = .{ .nanoseconds = 0 },
+            };
+        }
         return .{
             .inode = stat.inode,
             .kind = stat.kind,
@@ -149,7 +160,7 @@ const Snapshot = struct {
         const arena = self.arena.allocator();
         var entries = dir.iterate();
         while (try entries.next(io)) |entry| {
-            if (std.mem.eql(u8, entry.name, ".git")) continue;
+            if (shouldIgnore(entry.name)) continue;
             const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
@@ -187,6 +198,18 @@ const Snapshot = struct {
     }
 };
 
+fn shouldIgnore(name: []const u8) bool {
+    if (std.mem.eql(u8, name, ".git")) return true;
+    inline for (.{
+        ".sqlite",         ".sqlite-wal",  ".sqlite-shm",  ".sqlite-journal",
+        ".sqlite3",        ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal",
+        ".db",             ".db-wal",      ".db-shm",      ".db-journal",
+    }) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) return true;
+    }
+    return false;
+}
+
 test "watch detects nested edits, atomic saves, and deletion" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -197,6 +220,12 @@ test "watch detects nested edits, atomic saves, and deletion" {
 
     var watcher = try Watcher.init(io, gpa, path);
     defer watcher.deinit();
+    try std.testing.expect(!try watcher.scan(io));
+
+    // SQLite database & WAL/SHM writes must not trigger site reloads.
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.sqlite", .data = "db" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.sqlite-wal", .data = "wal" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.sqlite-shm", .data = "shm" });
     try std.testing.expect(!try watcher.scan(io));
 
     try tmp.dir.createDirPath(io, "templates");

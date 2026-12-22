@@ -8,8 +8,11 @@ pub const http = @import("lsx/http.zig");
 // Convenience re-exports for callers that do not need the submodule namespace.
 pub const Transpiler = transpile.Transpiler;
 pub const TranspileError = transpile.TranspileError;
+pub const Diagnostics = transpile.Diagnostics;
+pub const Options = transpile.Options;
 pub const transpileLSX = transpile.transpileLSX;
 pub const transpileLSXWithOffset = transpile.transpileLSXWithOffset;
+pub const transpileLSXWithOptions = transpile.transpileLSXWithOptions;
 pub const safeName = transpile.safeName;
 
 pub const Node = render.Node;

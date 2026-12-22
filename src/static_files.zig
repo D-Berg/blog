@@ -34,8 +34,8 @@ pub fn respond(
     const etag = try std.fmt.bufPrint(&etag_buf, "W/\"{x}-{x}-{x}-{x}\"", .{
         stat.inode, stat.size, stat.mtime.nanoseconds, stat.ctime.nanoseconds,
     });
-    for (request.headers) |header| {
-        if (std.mem.eql(u8, header.name, "if-none-match") and matchesEtag(header.value, etag)) {
+    if (request.getHeader("if-none-match")) |inm| {
+        if (matchesEtag(inm, etag)) {
             try req.respond("", .{
                 .status = .not_modified,
                 .transfer_encoding = .none,

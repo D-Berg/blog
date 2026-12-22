@@ -204,6 +204,59 @@ pub const Router = struct {
         if (allowed.contains(.GET)) allowed.insert(.HEAD);
         return .{ .method_not_allowed = allowed };
     }
+
+    pub const RouteInfo = struct {
+        method: Method,
+        pattern: []const u8,
+        name: ?[]const u8,
+        static_dir: ?[]const u8,
+    };
+
+    pub fn collectRoutes(self: *const Self, allocator: Allocator, out: *std.ArrayList(RouteInfo)) !void {
+        for (self.nodes.items) |node| {
+            for (std.enums.values(Method)) |method| {
+                if (node.routes.get(method)) |route| {
+                    try out.append(allocator, .{
+                        .method = method,
+                        .pattern = route.pattern,
+                        .name = route.name,
+                        .static_dir = switch (route.handler) {
+                            .static_dir => |d| d,
+                            .lua => null,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn hasStaticRoutes(self: *const Self) bool {
+        for (self.nodes.items) |node| {
+            for (node.routes.values) |slot| {
+                if (slot) |route| if (route.handler == .static_dir) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Clones the route trie for lock-free static route matching without a Lua VM.
+    pub fn cloneWithoutLua(self: *const Self, gpa: Allocator) !Self {
+        var copy: Self = .empty;
+        errdefer copy.deinit(gpa);
+        for (self.nodes.items) |node| {
+            for (std.enums.values(Method)) |method| {
+                if (node.routes.get(method)) |route| {
+                    const handler: RouteHandler = switch (route.handler) {
+                        .lua => .{ .lua = 0 },
+                        .static_dir => |dir| .{ .static_dir = try gpa.dupe(u8, dir) },
+                    };
+                    errdefer handler.deinit(gpa);
+                    _ = try copy.addNamedRoute(gpa, route.pattern, handler, method, route.name);
+                }
+            }
+        }
+        return copy;
+    }
 };
 
 fn wildcardValue(allocator: Allocator, path: []const u8) ![]const u8 {

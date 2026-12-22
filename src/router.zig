@@ -54,16 +54,20 @@ pub const Router = struct {
 
     pub fn deinit(self: *Self, gpa: Allocator) void {
         self.named.deinit(gpa);
-        for (self.nodes.items) |*node| {
-            node.children.deinit(gpa);
-            for (node.routes.values) |slot| {
-                if (slot) |route| {
-                    gpa.free(route.pattern);
-                    if (route.name) |name| gpa.free(name);
-                    route.handler.deinit(gpa);
+        {
+            self.nodes.lockPointers();
+            defer self.nodes.unlockPointers();
+            for (self.nodes.items) |*node| {
+                node.children.deinit(gpa);
+                for (node.routes.values) |slot| {
+                    if (slot) |route| {
+                        gpa.free(route.pattern);
+                        if (route.name) |name| gpa.free(name);
+                        route.handler.deinit(gpa);
+                    }
                 }
+                if (node.segment.len != 0) gpa.free(node.segment);
             }
-            if (node.segment.len != 0) gpa.free(node.segment);
         }
         self.nodes.deinit(gpa);
     }
@@ -121,6 +125,8 @@ pub const Router = struct {
             node = child;
         }
 
+        self.nodes.lockPointers();
+        defer self.nodes.unlockPointers();
         const slot = self.nodes.items[node].routes.getPtr(method);
         const previous = slot.*;
         const pattern = try gpa.dupe(u8, path);

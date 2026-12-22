@@ -139,10 +139,14 @@ const Shared = struct {
     }
 
     fn deinit(self: *Shared) void {
-        var it = self.docs.iterator();
-        while (it.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.text);
+        {
+            self.docs.lockPointers();
+            defer self.docs.unlockPointers();
+            var it = self.docs.iterator();
+            while (it.next()) |entry| {
+                self.gpa.free(entry.key_ptr.*);
+                self.gpa.free(entry.value_ptr.text);
+            }
         }
         self.docs.deinit(self.gpa);
         if (self.fallback_types_dir) |d| self.gpa.free(d);
@@ -544,6 +548,8 @@ fn handleDocUpdate(
         errdefer gpa.free(duped_text);
 
         if (shared.docs.getPtr(uri)) |existing| {
+            shared.docs.lockPointers();
+            defer shared.docs.unlockPointers();
             gpa.free(existing.text);
             existing.text = duped_text;
             existing.has_lsx_error = has_lsx_err;

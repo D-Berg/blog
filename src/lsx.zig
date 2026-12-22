@@ -2,6 +2,7 @@
 
 pub const transpile = @import("lsx/transpile.zig");
 pub const render = @import("lsx/render.zig");
+pub const lua_render = @import("lsx/lua_render.zig");
 pub const http = @import("lsx/http.zig");
 
 // Convenience re-exports for callers that do not need the submodule namespace.
@@ -24,5 +25,6 @@ pub const resolveFile = http.resolveFile;
 test {
     _ = transpile;
     _ = render;
+    _ = lua_render;
     _ = http;
 }

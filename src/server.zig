@@ -18,7 +18,6 @@ const Watcher = @import("watch.zig");
 const error_page = @import("error_page.zig");
 
 const etlua = @embedFile("etlua");
-const lsx_runtime = @embedFile("lsx/render.lua");
 const web_runtime = @embedFile("web.lua");
 const datastar_path = "/_twig/datastar-1.0.5.js";
 const datastar_script_tag = "<script type=\"module\" src=\"" ++ datastar_path ++ "\"></script>";
@@ -557,11 +556,17 @@ fn luaErrorMessage(lua: *const zlua.State) []const u8 {
 const LuaSite = struct {
     // Each VM is used by one lease at a time. Pool its small allocations
     // locally so the backing GPA only tracks the VM's larger allocations.
+    // Keep bucket pages at 32 KiB (well below glibc's 128 KiB mmap threshold)
+    // so releasing an empty bucket does not trigger kernel mmap/munmap churn.
     const VmAllocator = std.heap.DebugAllocator(.{
         .stack_trace_frames = 0,
         .thread_safe = false,
         .backing_allocator_zeroes = false,
+        .page_size = 32 * 1024,
     });
+
+    extern fn lua_gc(state: *zlua.LuaState, what: c_int, ...) c_int;
+    const LUA_GCGEN: c_int = 7;
 
     vm_gpa: VmAllocator,
     lua: zlua.State,
@@ -582,6 +587,7 @@ const LuaSite = struct {
                 .debug = site.debug,
                 .datastar_script = if (site.datastar_inspector != null) datastar_debug_script_tags else datastar_script_tag,
                 .db_ctx = .{ .gpa = gpa, .io = io, .site_path = site.path },
+                .render_state = .init(gpa),
             },
         };
 
@@ -593,7 +599,7 @@ const LuaSite = struct {
         errdefer {
             lua.close();
             self.router.deinit(gpa);
-            self.ctx.freeTemplates();
+            self.ctx.deinit();
         }
         lua.openLibs();
 
@@ -612,14 +618,7 @@ const LuaSite = struct {
             self.ctx.traceback = lua.ref(zlua.REGISTRYINDEX);
         }
 
-        lua.loadBuffer(lsx_runtime, "@lsx-runtime") catch |err| {
-            log.err("Failed to load LSX runtime {t}: {s}", .{ err, lua.toLString(-1) });
-            return err;
-        };
-        lua.pcall(0, 0, 0) catch |err| {
-            log.err("Failed to initialize LSX runtime {t}: {s}", .{ err, lua.toLString(-1) });
-            return err;
-        };
+        self.ctx.bhp_render_ref = lsx.lua_render.install(lua, &self.ctx.render_state);
 
         _ = lua.getGlobal("package");
         _ = lua.getField(-1, "preload");
@@ -643,6 +642,10 @@ const LuaSite = struct {
             return err;
         };
 
+        // Generational GC collects short-lived per-request tables and strings
+        // in fast minor cycles instead of traversing long-lived site state.
+        _ = lua_gc(lua.inner, LUA_GCGEN);
+
         return self;
     }
 
@@ -651,7 +654,7 @@ const LuaSite = struct {
         self.lua.close();
         _ = self.vm_gpa.deinit();
         self.router.deinit(gpa);
-        self.ctx.freeTemplates();
+        self.ctx.deinit();
         gpa.destroy(self);
     }
 };
@@ -1133,15 +1136,21 @@ const LuaContext = struct {
     on_not_found: ?zlua.Idx = null,
     on_internal_server_error: ?zlua.Idx = null,
     db_ctx: db.Context,
-    templates: std.StringHashMapUnmanaged([]const u8) = .empty,
+    render_state: lsx.lua_render.RenderState,
+    bhp_render_ref: zlua.Idx = 0,
+    templates: std.StringHashMapUnmanaged(zlua.Idx) = .empty,
 
-    fn freeTemplates(self: *LuaContext) void {
-        var templates = self.templates.iterator();
-        while (templates.next()) |entry| {
-            self.gpa.free(entry.key_ptr.*);
-            self.gpa.free(entry.value_ptr.*);
+    fn deinit(self: *LuaContext) void {
+        {
+            self.templates.lockPointers();
+            defer self.templates.unlockPointers();
+            var templates = self.templates.iterator();
+            while (templates.next()) |entry| {
+                self.gpa.free(entry.key_ptr.*);
+            }
         }
         self.templates.deinit(self.gpa);
+        self.render_state.deinit();
     }
 };
 
@@ -1403,8 +1412,8 @@ fn twig_render_lsx(s: ?*zlua.LuaState) callconv(.c) c_int {
 
 fn renderLsx(lua: *const zlua.State, ctx: *LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
     const traceback = pushTraceback(lua, ctx.traceback);
-    if (ctx.templates.get(relative)) |bytecode| {
-        lua.loadBuffer(bytecode, relative) catch return error.RenderFailed;
+    if (ctx.templates.get(relative)) |func_ref| {
+        _ = lua.rawGetI(zlua.REGISTRYINDEX, func_ref);
     } else {
         try loadTemplate(lua, ctx, relative);
         if (ctx.templates.count() < 256) cacheTemplate(lua, ctx, relative) catch {};
@@ -1413,8 +1422,7 @@ fn renderLsx(lua: *const zlua.State, ctx: *LuaContext, relative: [:0]const u8) e
     lua.pcall(1, 1, traceback) catch return error.RenderFailed;
     const node = lua.getTop();
 
-    _ = lua.getGlobal("bhp");
-    _ = lua.getField(-1, "render");
+    _ = lua.rawGetI(zlua.REGISTRYINDEX, ctx.bhp_render_ref);
     lua.pushValue(node);
     lua.pcall(1, 1, traceback) catch return error.RenderFailed;
 }
@@ -1422,11 +1430,10 @@ fn renderLsx(lua: *const zlua.State, ctx: *LuaContext, relative: [:0]const u8) e
 fn cacheTemplate(lua: *const zlua.State, ctx: *LuaContext, path: []const u8) !void {
     const owned = try ctx.gpa.dupe(u8, path);
     errdefer ctx.gpa.free(owned);
-    var bytecode: Io.Writer.Allocating = .init(ctx.gpa);
-    defer bytecode.deinit();
-    try lua.dump(&bytecode.writer, false);
     try ctx.templates.ensureUnusedCapacity(ctx.gpa, 1);
-    ctx.templates.putAssumeCapacityNoClobber(owned, try bytecode.toOwnedSlice());
+    lua.pushValue(-1);
+    const func_ref = lua.ref(zlua.REGISTRYINDEX);
+    ctx.templates.putAssumeCapacityNoClobber(owned, func_ref);
 }
 
 fn loadTemplate(lua: *const zlua.State, ctx: *const LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
@@ -1482,8 +1489,9 @@ test "LSX escapes interpolated text and attributes while preserving trusted mark
     try lua.new(0);
     defer lua.close();
     lua.openLibs();
-    try lua.loadBuffer(lsx_runtime, "@lsx-runtime");
-    try lua.pcall(0, 0, 0);
+    var render_state = lsx.lua_render.RenderState.init(std.testing.allocator);
+    defer render_state.deinit();
+    _ = lsx.lua_render.install(&lua, &render_state);
 
     const source =
         \\local text = [["A & B" < C]]

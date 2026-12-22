@@ -32,30 +32,28 @@ return <><!DOCTYPE html>
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#17262a" />
-    <title>Relay · Incident desk</title>
+    <title>Relay — Incident desk</title>
     <link rel="stylesheet" href="/assets/relay.css" />
     { twig.raw(twig.datastar.script()) }
 </head>
 <body data-signals={ signals }>
     <a class="skip" href="#main">Skip to incidents</a>
     <aside class="sidebar">
-        <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Relay</a>
+        <a class="brand" href="/">Relay</a>
         <nav aria-label="Workspace">
-            <a href="#main" class="active"><span class="nav-icon queue-icon" aria-hidden="true"></span> Incident desk</a>
-            <a href="#drill"><span class="nav-icon pulse-icon" aria-hidden="true"></span> Alert drill</a>
+            <a href="#main" class="active">Incident desk</a>
+            <a href="#drill">Alert drill</a>
         </nav>
-        <div class="sidebar-foot"><i class="online-dot" aria-hidden="true"></i> Local training workspace</div>
     </aside>
     <main id="main">
         <header class="page-heading">
-            <div><h1>Incident desk</h1><p>Triage incoming alerts and track their resolution.</p></div>
-            <a class="button secondary heading-link" href="#drill"><span aria-hidden="true">↘</span> Alert drill</a>
+            <h1>Incident desk</h1>
+            <a class="button secondary heading-link" href="#drill">Alert drill</a>
         </header>
         { twig.raw(twig.render("templates/counts.lsx", props.counts)) }
         <form id="incident-filters" class="filters" method="get" action="/" data-on:submit__prevent={ reload }>
-            <label class="search"><span>Search incidents</span>
-                <input type="search" name="q" value={ view.q } maxlength="80" placeholder="Search title or service…"
+            <label class="search"><span>Search</span>
+                <input type="search" name="q" value={ view.q } maxlength="80" placeholder="Title or service"
                     data-bind="q" data-on:input="clearTimeout(el.searchTimer); el.searchTimer = setTimeout(() => el.form.requestSubmit(), 250)"
                     data-attr:disabled="$_saving" />
             </label>
@@ -75,10 +73,10 @@ return <><!DOCTYPE html>
                     <option value="info" selected={ view.severity == "info" }>Info</option>
                 </select>
             </label>
-            <button class="button secondary" type="submit" data-attr:disabled="$_saving">Refresh queue</button>
+            <button class="button secondary" type="submit" data-attr:disabled="$_saving">Refresh</button>
         </form>
         { twig.raw(twig.render("templates/board.lsx", props)) }
-        <section id="drill" class="drill panel" aria-labelledby="drill-title">
+        <section id="drill" class="drill" aria-labelledby="drill-title">
             <div>
                 <h2 id="drill-title">Alert drill</h2>
                 <form method="post" action="/drill" data-indicator="_drillBusy" data-on:submit__prevent={ run_drill }
@@ -97,7 +95,7 @@ return <><!DOCTYPE html>
                 </form>
             </div>
             { twig.raw(twig.render("templates/drill.lsx", {})) }
-            <p class="drill-error" role="status" data-show="$_drillError" style="display:none">The drill could not start. Try again when a stream is available.</p>
+            <p class="drill-error" role="status" data-show="$_drillError" style="display:none">Could not start the drill. Try again.</p>
         </section>
     </main>
 </body>

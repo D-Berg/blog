@@ -14,4 +14,4 @@ assert(redirect.headers.location == "/class/pinch-and-coil?booked=1#booking")
 options.follow_redirects = true
 local confirmation = client:post(booking, options)
 assert(confirmation.status == 200)
-assert(confirmation.body:find("Your preview request was accepted.", 1, true))
+assert(confirmation.body:find("Your request for Pinch &amp; coil has been received.", 1, true))

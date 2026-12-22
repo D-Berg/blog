@@ -5,16 +5,15 @@ return <><!DOCTYPE html>
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Hello from Twig</title>
+    <title>{ "Hello, " .. props.name }</title>
     <link rel="stylesheet" href="/static/hello.css" />
 </head>
 <body>
     <main>
         <h1>{ "Hello, " .. props.name .. "!" }</h1>
-        <p>This greeting comes from an LSX template.</p>
         <ul>
-            <li><a href="/hello/Grace">Pass a different name</a></li>
-            <li><a href="/template-error">Try to render a missing template</a></li>
+            <li><a href="/hello/Grace">Greet Grace</a></li>
+            <li><a href="/template-error">Render a missing template</a></li>
         </ul>
     </main>
 </body>

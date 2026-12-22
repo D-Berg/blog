@@ -1,0 +1,159 @@
+local props = ...
+local twig = require("twig")
+local view = props.view
+local icons = props.icons
+local view_url = props.view_url
+
+local signals = twig.json.encode({
+    view = view.view,
+    folder = view.folder or 0,
+    q = view.q,
+    sort = view.sort,
+    layout = view.layout,
+    selected = view.selected or 0,
+    _panel = "",
+})
+
+local reload = [[
+    el.req?.abort();
+    el.req = new AbortController();
+    @get('/', {requestCancellation: el.req, filterSignals: {include: /^(view|folder|q|sort|layout|selected)$/}})
+]]
+
+local function section_click(section)
+    return "$view = '" .. section .. "'; $folder = 0; $q = ''; $selected = 0; document.getElementById('drive-filter-form').requestSubmit()"
+end
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Drive</title>
+    <link rel="stylesheet" href="/assets/drive.css" />
+    { twig.raw(twig.datastar.script()) }
+</head>
+<body data-signals={ signals }>
+    <a class="skip" href="#main">Skip to files</a>
+    <aside class="sidebar">
+        <a class="brand" href="/" data-on:click__prevent={ section_click("drive") }>
+            { icons.drive }
+            <span>Drive</span>
+        </a>
+        <div class="create-actions">
+            <button type="button" class="btn primary full"
+                data-on:click="$_panel = $_panel === 'upload' ? '' : 'upload'"
+                data-attr:aria-expanded="$_panel === 'upload' ? 'true' : 'false'">
+                { icons.upload }
+                <span>Upload file</span>
+            </button>
+            <div class="create-secondary">
+                <button type="button" class="btn secondary"
+                    data-on:click="$_panel = $_panel === 'folder' ? '' : 'folder'"
+                    data-attr:aria-expanded="$_panel === 'folder' ? 'true' : 'false'">
+                    { icons.folder_plus }
+                    <span>Folder</span>
+                </button>
+                <button type="button" class="btn secondary"
+                    data-on:click="$_panel = $_panel === 'doc' ? '' : 'doc'"
+                    data-attr:aria-expanded="$_panel === 'doc' ? 'true' : 'false'">
+                    { icons.file_plus }
+                    <span>Document</span>
+                </button>
+            </div>
+        </div>
+        <nav class="side-nav" aria-label="Drive sections">
+            <a href="/" class={ view.view == "drive" and "active" or nil }
+                data-class:active="$view === 'drive'"
+                data-on:click__prevent={ section_click("drive") }>
+                { icons.drive }<span>My Drive</span>
+            </a>
+            <a href={ view_url(view, { view = "starred", folder = false, q = false, selected = false }) }
+                class={ view.view == "starred" and "active" or nil }
+                data-class:active="$view === 'starred'"
+                data-on:click__prevent={ section_click("starred") }>
+                { icons.star }<span>Starred</span>
+            </a>
+            <a href={ view_url(view, { view = "recent", folder = false, q = false, selected = false }) }
+                class={ view.view == "recent" and "active" or nil }
+                data-class:active="$view === 'recent'"
+                data-on:click__prevent={ section_click("recent") }>
+                { icons.clock }<span>Recent</span>
+            </a>
+            <a href={ view_url(view, { view = "trash", folder = false, q = false, selected = false }) }
+                class={ view.view == "trash" and "active" or nil }
+                data-class:active="$view === 'trash'"
+                data-on:click__prevent={ section_click("trash") }>
+                { icons.trash }<span>Trash</span>
+            </a>
+        </nav>
+        { twig.raw(twig.render("templates/storage.lsx", props)) }
+    </aside>
+    <div class="shell">
+        <header class="topbar">
+            <form id="drive-filter-form" class="search-form" method="get" action="/" data-on:submit__prevent={ reload }>
+                <input type="hidden" name="view" data-bind="view" value={ view.view } />
+                <input type="hidden" name="folder" data-bind="folder" value={ view.folder and tostring(view.folder) or "0" } />
+                <input type="hidden" name="sort" data-bind="sort" value={ view.sort } />
+                <input type="hidden" name="layout" data-bind="layout" value={ view.layout } />
+                <input type="hidden" name="selected" data-bind="selected" value={ view.selected and tostring(view.selected) or "0" } />
+                <label class="search-box">
+                    <span class="sr-only">Search files and folders</span>
+                    { icons.search }
+                    <input type="search" name="q" value={ view.q } maxlength="80" placeholder="Search in Drive"
+                        data-bind="q"
+                        data-on:input="clearTimeout(el.t); el.t = setTimeout(() => el.form.requestSubmit(), 200)" />
+                </label>
+            </form>
+        </header>
+        <section class="action-drawer" data-show="$_panel !== ''" style="display:none" aria-label="Create or upload">
+            <form class="drawer-form" method="post" action="/upload" enctype="multipart/form-data"
+                data-show="$_panel === 'upload'"
+                data-on:submit__prevent="Promise.resolve(@post('/upload', {contentType: 'form'})).then(() => { el.elements.file.value = ''; $_panel = '' })">
+                <input type="hidden" name="view" data-attr:value="$view" value={ view.view } />
+                <input type="hidden" name="folder" data-attr:value="$folder || ''" value={ view.folder and tostring(view.folder) or "" } />
+                <input type="hidden" name="sort" data-attr:value="$sort" value={ view.sort } />
+                <input type="hidden" name="layout" data-attr:value="$layout" value={ view.layout } />
+                <label for="upload-file">Upload file (up to 1 MB)</label>
+                <div class="drawer-row">
+                    <input id="upload-file" type="file" name="file" required />
+                    <button type="submit" class="btn primary">Upload</button>
+                    <button type="button" class="btn secondary" data-on:click="$_panel = ''">Cancel</button>
+                </div>
+            </form>
+            <form class="drawer-form" method="post" action="/folders"
+                data-show="$_panel === 'folder'"
+                data-on:submit__prevent="Promise.resolve(@post('/folders', {contentType: 'form'})).then(() => { el.elements.name.value = ''; $_panel = '' })">
+                <input type="hidden" name="view" data-attr:value="$view" value={ view.view } />
+                <input type="hidden" name="folder" data-attr:value="$folder || ''" value={ view.folder and tostring(view.folder) or "" } />
+                <input type="hidden" name="sort" data-attr:value="$sort" value={ view.sort } />
+                <input type="hidden" name="layout" data-attr:value="$layout" value={ view.layout } />
+                <label for="new-folder-name">Folder name</label>
+                <div class="drawer-row">
+                    <input id="new-folder-name" type="text" name="name" placeholder="Untitled folder" maxlength="120" required />
+                    <button type="submit" class="btn primary">Create</button>
+                    <button type="button" class="btn secondary" data-on:click="$_panel = ''">Cancel</button>
+                </div>
+            </form>
+            <form class="drawer-form" method="post" action="/files/new"
+                data-show="$_panel === 'doc'"
+                data-on:submit__prevent="Promise.resolve(@post('/files/new', {contentType: 'form'})).then(() => { el.elements.name.value = ''; $_panel = '' })">
+                <input type="hidden" name="view" data-attr:value="$view" value={ view.view } />
+                <input type="hidden" name="folder" data-attr:value="$folder || ''" value={ view.folder and tostring(view.folder) or "" } />
+                <input type="hidden" name="sort" data-attr:value="$sort" value={ view.sort } />
+                <input type="hidden" name="layout" data-attr:value="$layout" value={ view.layout } />
+                <label for="new-doc-name">Document name</label>
+                <div class="drawer-row">
+                    <input id="new-doc-name" type="text" name="name" placeholder="notes.md" maxlength="120" required />
+                    <button type="submit" class="btn primary">Create</button>
+                    <button type="button" class="btn secondary" data-on:click="$_panel = ''">Cancel</button>
+                </div>
+            </form>
+        </section>
+        <main id="main">
+            { twig.raw(twig.render("templates/workspace.lsx", props)) }
+        </main>
+    </div>
+</body>
+</html>
+</>

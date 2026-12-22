@@ -10,7 +10,7 @@ local function boardAction(line)
 end
 
 local function Stamp()
-    return <span id="snapshot" class="snapshot"><span>Board updated</span><strong>{ props.updated .. " UTC" }</strong></span>
+    return <span id="snapshot" class="snapshot">Updated <strong>{ props.updated .. " UTC" }</strong></span>
 end
 
 local function Status(attrs)
@@ -40,17 +40,19 @@ local function Board()
         </tr>
     end
 
-    return <section id="departure-board" class="panel board" aria-labelledby="departures-title" data-attr:aria-busy="$_boardBusy ? 'true' : null" data-init={ "$_line = '" .. props.line.id .. "'" }>
+    return <section id="departure-board" class="board" aria-labelledby="departures-title" data-attr:aria-busy="$_boardBusy ? 'true' : null" data-init={ "$_line = '" .. props.line.id .. "'" }>
         <header class="board-top">
-            <div>
+            <div class="board-meta">
                 <h2 id="departures-title">Departures</h2>
                 <p>{ string.format("%d services · %d delayed", #props.departures, props.delayed) }</p>
             </div>
-            <button class="refresh" type="button" data-on:click={ boardAction(props.line) } data-attr:disabled="$_simulationBusy || $_boardBusy" data-indicator="_boardBusy">
-                <span data-text="$_boardBusy ? 'Refreshing…' : 'Refresh board'">Refresh board</span>
-            </button>
+            <div class="board-controls">
+                <nav class="filters" aria-label="Filter by line">{ filters }</nav>
+                <button class="secondary-btn" type="button" data-on:click={ boardAction(props.line) } data-attr:disabled="$_simulationBusy || $_boardBusy" data-indicator="_boardBusy">
+                    <span data-text="$_boardBusy ? 'Refreshing…' : 'Refresh'">Refresh</span>
+                </button>
+            </div>
         </header>
-        <nav class="filters" aria-label="Filter by line">{ filters }</nav>
         <div class="table-wrap" role="region" aria-label="Departure times" tabindex="0">
             <table>
                 <thead><tr><th scope="col">Service</th><th scope="col">Destination</th><th scope="col">Time</th><th scope="col" class="platform">Platform</th><th scope="col">Status</th></tr></thead>
@@ -62,7 +64,7 @@ end
 
 local function Details()
     local train = props.selected
-    local content = <p class="empty">Select a destination on the board to see its platform, route, and service notes.</p>
+    local content = <p class="empty">Select a destination to view its platform, route, and service notes.</p>
     if train then
         local tracked = "$_tracked === '" .. train.service .. "'"
         local toggle = "$_tracked = " .. tracked .. " ? '' : '" .. train.service .. "'"
@@ -87,7 +89,7 @@ local function Details()
             </button>
         </>
     end
-    return <section id="departure-detail" class="panel detail" aria-labelledby="detail-title" aria-live="polite" data-attr:aria-busy="$_detailBusy ? 'true' : null" data-init={ train and ("$_selected = '" .. train.service .. "'") or false }>
+    return <section id="departure-detail" class="detail" aria-labelledby="detail-title" aria-live="polite" data-attr:aria-busy="$_detailBusy ? 'true' : null" data-init={ train and ("$_selected = '" .. train.service .. "'") or false }>
         <h2 id="detail-title">Journey details</h2>
         { content }
     </section>
@@ -99,13 +101,13 @@ local function Feed()
         local index = props.phase + 1 - offset
         notices[#notices + 1] = <li id={ "notice-" .. index }>{ props.events[index].headline }</li>
     end
-    local content = <p class="empty">Run the simulation to see platform, boarding, and delay updates.</p>
+    local content = <p class="empty">No station updates yet.</p>
     if props.phase > 0 then
         content = <ol class="notices">{ notices }</ol>
     end
 
-    return <section id="service-feed" class="panel feed" aria-labelledby="feed-title" aria-live="polite" data-init={ "$_phase = " .. props.phase }>
-        <header><h2 id="feed-title">Service feed</h2><span>{ string.format("%d / %d updates", props.phase, #props.events) }</span></header>
+    return <section id="service-feed" class="feed" aria-labelledby="feed-title" aria-live="polite" data-init={ "$_phase = " .. props.phase }>
+        <header><h2 id="feed-title">Service updates</h2><span>{ string.format("%d / %d", props.phase, #props.events) }</span></header>
         { content }
     </section>
 end
@@ -125,8 +127,8 @@ return <><!DOCTYPE html>
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="An interactive sample departures board powered by Twig and Datastar." />
-    <title>Interline | North Central departures</title>
+    <meta name="description" content="Train departures and platform updates for North Central station." />
+    <title>Interline — North Central departures</title>
     <link rel="stylesheet" href="/assets/interline.css" />
     { twig.raw(twig.datastar.script()) }
 </head>
@@ -140,36 +142,30 @@ return <><!DOCTYPE html>
     <main class="wrap">
         <header class="page-header">
             <div>
-                <p class="eyebrow">Sample timetable</p>
-                <h1>Departure board</h1>
+                <h1>North Central departures</h1>
+                <Stamp />
             </div>
-            <Stamp />
-        </header>
-        <section class="simulation" aria-labelledby="simulation-title">
-            <div>
-                <h2 id="simulation-title">Live simulation</h2>
-                <p data-text={ "$_simulationBusy ? 'Receiving station updates…' : $_phase === " .. #props.events .. " ? 'Simulation complete' : $_phase > 0 ? 'Simulation stopped' : 'Four station updates in five seconds'" } role="status">Four station updates in five seconds</p>
-            </div>
-            <div class="simulation-actions">
-                <button id="play-simulation" type="button" data-indicator="_simulationBusy"
+            <div class="simulation-bar" aria-label="Station update playback">
+                <span class="simulation-status" data-text={ "$_simulationBusy ? 'Receiving updates…' : $_phase === " .. #props.events .. " ? 'Playback complete' : $_phase > 0 ? 'Stopped' : '4 scheduled updates'" } role="status">4 scheduled updates</span>
+                <button id="play-simulation" class="primary-btn" type="button" data-indicator="_simulationBusy"
                     data-attr:disabled="$_simulationBusy || $_boardBusy || $_detailBusy"
                     data-on:click="$_simulation = new AbortController(); @get('/simulation/' + $_line + '/' + $_selected, {requestCancellation: $_simulation})">
-                    <span data-text="$_phase ? 'Replay simulation' : 'Run simulation'">Run simulation</span>
+                    <span data-text="$_phase ? 'Replay updates' : 'Play updates'">Play updates</span>
                 </button>
-                <button id="stop-simulation" class="refresh" type="button" disabled data-attr:disabled="!$_simulationBusy"
+                <button id="stop-simulation" class="secondary-btn" type="button" disabled data-attr:disabled="!$_simulationBusy"
                     data-on:click="$_simulation?.abort()">Stop</button>
             </div>
-        </section>
+        </header>
         <div class="tracking" role="status" data-show="$_tracked !== ''" style="display:none">
             <p>{ "Tracking " }<strong data-text="$_tracked"></strong></p>
-            <button type="button" data-on:click="$_tracked = ''">Clear tracking</button>
+            <button class="secondary-btn" type="button" data-on:click="$_tracked = ''">Clear</button>
         </div>
         <div class="workspace">
             <Board />
             <div class="side"><Details /><Feed /></div>
         </div>
     </main>
-    <footer class="wrap footer">Fictional services for the Twig and Datastar demo.</footer>
+    <footer class="wrap footer">Interline Rail · North Central Station</footer>
 </body>
 </html>
 </>

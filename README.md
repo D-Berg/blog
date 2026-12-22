@@ -33,6 +33,7 @@ For a site in a separate workspace, `twig init` generates `.luarc.json` and `typ
 | Flask-style templates | An LSX greeting, static CSS, and a deliberate missing-template error | `http://127.0.0.1:6974` |
 | JSON API | JSON responses, request decoding, and input validation | `http://127.0.0.1:6976` |
 | Relay | A Datastar incident desk with live search, SQLite-backed triage, and a cancellable alert drill | `http://127.0.0.1:6977` |
+| Drive | A cloud file manager with nested folders, SQLite blob uploads/downloads, inline editing, starring, and trash | `http://127.0.0.1:6978` |
 
 Run each demo in its own terminal.
 
@@ -44,6 +45,7 @@ zig build run -- --debug examples/flask_routing
 zig build run -- --debug examples/flask_templates
 zig build run -- examples/json-api
 zig build run -- examples/relay
+zig build run -- examples/drive
 ```
 
 The two Flask-style demos adapt the routing, HTTP methods, templates, and static-file examples to Lua and LSX. [Flask quickstart](https://flask.palletsprojects.com/en/stable/quickstart/)

@@ -1,0 +1,10 @@
+local props = ...
+local storage = props.storage
+
+return <div id="drive-storage" class="storage">
+    <div class="storage-bar" role="progressbar" aria-label="Storage used"
+        aria-valuenow={ storage.percent } aria-valuemin="0" aria-valuemax="100">
+        <span style={ "width:" .. storage.percent .. "%" }></span>
+    </div>
+    <p>{ storage.used_label .. " of " .. storage.quota_label .. " used" }</p>
+</div>

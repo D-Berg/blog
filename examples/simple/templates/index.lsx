@@ -1,26 +1,14 @@
 local props = ...
 local entries = props.entries or {}
 local posts = {}
-local debug_script = ""
 
 table.sort(entries, function(a, b) return a.date > b.date end)
 for _, entry in ipairs(entries) do
     posts[#posts + 1] = <article class="post-preview">
-        <div class="post-meta">
-            <span class="date blue">{ entry.date }</span>
-        </div>
+        <time class="date" datetime={ entry.date }>{ entry.date }</time>
         <h2><a href={ entry.link }>{ entry.title }</a></h2>
-        <p>{ entry.content }</p>
+        <p>{ entry.summary or entry.content }</p>
     </article>
-end
-
-if props.is_debug then
-    debug_script = [[<script>
-        const ev = new EventSource("/events");
-        ev.addEventListener("message", (event) => {
-            if (event.data === "reload") window.location.reload();
-        });
-    </script>]]
 end
 
 return <><!DOCTYPE html>
@@ -29,17 +17,14 @@ return <><!DOCTYPE html>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Daniel Berg</title>
-    <link rel="stylesheet" href="style.css" />
-    { require("twig").raw(debug_script) }
+    <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
     <header class="header">
-        <div class="container">
-            <h1>Daniel <span class="purple">Berg</span></h1>
-            <nav>
-                <a href="/">/Home</a>
-                <a href="/about">/About</a>
-                <a href="/contact">/Contact</a>
+        <div class="container header-inner">
+            <a class="brand" href="/">Daniel Berg</a>
+            <nav aria-label="Primary">
+                <a href="/" aria-current="page">Writing</a>
             </nav>
         </div>
     </header>
@@ -48,7 +33,7 @@ return <><!DOCTYPE html>
     </main>
     <footer class="footer">
         <div class="container">
-            <p>&copy; { os.date("%Y") } My Blog. All rights reserved.</p>
+            <p>&copy; { os.date("%Y") .. " Daniel Berg" }</p>
         </div>
     </footer>
 </body>

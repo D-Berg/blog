@@ -10,7 +10,7 @@ local transitions = {
 }
 
 local function severity(item)
-    return <span class={ "severity " .. item.severity }><i aria-hidden="true"></i>{ severities[item.severity] }</span>
+    return <span class={ "severity " .. item.severity }>{ severities[item.severity] }</span>
 end
 
 local function incident_href(id)
@@ -40,7 +40,7 @@ end
 
 local function detail(item)
     if not item then
-        return <div class="empty"><h3>No incident selected</h3><p>Choose an incident from the queue to see its details.</p></div>
+        return <div class="empty"><h3>No incident selected</h3><p>Select an incident from the queue.</p></div>
     end
     local transition = transitions[item.status]
     local path = ("/incidents/%d/%s"):format(item.id, transition.action)
@@ -61,14 +61,14 @@ local function detail(item)
             <div><dt>Status</dt><dd><span class={ "state " .. item.status }>{ names[item.status] }</span></dd></div>
         </dl>
         <div class="next-step">
-            <h3>Suggested next step</h3>
+            <h3>Next step</h3>
             <p>{ item.next_step }</p>
         </div>
         <form class="incident-action" method="post" action={ path } data-indicator="_saving" data-on:submit__prevent={ submit }>
             <input type="hidden" name="q" value={ view.q } />
             <input type="hidden" name="state" value={ view.state } />
             <input type="hidden" name="severity" value={ view.severity } />
-            <button type="submit" class="button primary action-button" data-attr:disabled="$_saving">{ transition.label } <span aria-hidden="true">→</span></button>
+            <button type="submit" class="button primary" data-attr:disabled="$_saving">{ transition.label }</button>
             <p class="notice" role="status">{ props.notice or "" }</p>
         </form>
     </>
@@ -80,15 +80,15 @@ local queue
 if #rows > 0 then
     queue = <ul class="incidents">{ rows }</ul>
 else
-    queue = <div class="empty"><h3>No matching incidents</h3><p>Try a different search or filter.</p></div>
+    queue = <div class="empty"><h3>No matching incidents</h3><p>Adjust your search or filters.</p></div>
 end
 
 return <div id="incident-board" class="board">
-    <section class="queue panel" aria-labelledby="queue-title">
+    <section class="queue" aria-labelledby="queue-title">
         <header><h2 id="queue-title">Queue</h2><p aria-live="polite">{ #rows == 50 and "Showing 50 most recent" or (#rows .. (#rows == 1 and " incident" or " incidents")) }</p></header>
         { queue }
     </section>
-    <section id="incident-detail" class="detail panel" aria-label="Incident details">
+    <section id="incident-detail" class="detail" aria-label="Incident details">
         { detail(props.selected) }
     </section>
 </div>

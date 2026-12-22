@@ -3,7 +3,7 @@ local twig = require("twig")
 local incident = props.incident
 if not props.drill then
     return <div id="drill-progress" class="drill-progress" aria-live="polite">
-        <p>Run a drill to see simulated alerts arrive in stages. A completed drill adds an incident to the queue.</p>
+        <p>Select a scenario and run a drill to append a new incident to the queue.</p>
     </div>
 end
 
@@ -19,7 +19,7 @@ if incident then
         .. "filters.requestSubmit(); filters.scrollIntoView() }"
     inspect = <a class="drill-link" href={ twig.url_for("desk", nil, { incident = incident }) }
         data-init="document.getElementById('incident-filters').requestSubmit()"
-        data-on:click__prevent={ action }>{ ("Inspect INC-%04d"):format(incident) } <span aria-hidden="true">→</span></a>
+        data-on:click__prevent={ action }>{ ("Inspect INC-%04d"):format(incident) }</a>
 end
 
 return <div id="drill-progress" class="drill-progress" aria-live="polite">

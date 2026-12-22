@@ -1,0 +1,377 @@
+local props = ...
+local view = props.view
+local icons = props.icons
+local view_url = props.view_url
+local selected = props.selected
+
+local function js_str(s)
+    return "'" .. tostring(s or ""):gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
+end
+
+local function nav_action(overrides)
+    local parts = {}
+    if overrides.view ~= nil then parts[#parts + 1] = "$view = " .. js_str(overrides.view) end
+    if overrides.folder ~= nil then
+        parts[#parts + 1] = "$folder = " .. (overrides.folder and tostring(overrides.folder) or "0")
+    end
+    if overrides.q ~= nil then parts[#parts + 1] = "$q = " .. js_str(overrides.q) end
+    if overrides.sort ~= nil then parts[#parts + 1] = "$sort = " .. js_str(overrides.sort) end
+    if overrides.layout ~= nil then parts[#parts + 1] = "$layout = " .. js_str(overrides.layout) end
+    if overrides.selected ~= nil then
+        parts[#parts + 1] = "$selected = " .. (overrides.selected and tostring(overrides.selected) or "0")
+    end
+    parts[#parts + 1] = "document.getElementById('drive-filter-form').requestSubmit()"
+    return table.concat(parts, "; ")
+end
+
+local function hidden_state()
+    return <>
+        <input type="hidden" name="view" value={ view.view } />
+        <input type="hidden" name="folder" value={ view.folder and tostring(view.folder) or "" } />
+        <input type="hidden" name="q" value={ view.q } />
+        <input type="hidden" name="sort" value={ view.sort } />
+        <input type="hidden" name="layout" value={ view.layout } />
+        <input type="hidden" name="selected" value={ view.selected and tostring(view.selected) or "" } />
+    </>
+end
+
+local heading
+if view.q ~= "" then
+    heading = <h1 class="heading-title">{ 'Search results for "' .. view.q .. '"' }</h1>
+elseif view.view == "starred" then
+    heading = <h1 class="heading-title">Starred</h1>
+elseif view.view == "recent" then
+    heading = <h1 class="heading-title">Recent</h1>
+elseif view.view == "trash" then
+    heading = <h1 class="heading-title">Trash</h1>
+else
+    local crumb_nodes = {}
+    if #props.breadcrumbs == 0 then
+        crumb_nodes[1] = <span class="crumb-current">My Drive</span>
+    else
+        crumb_nodes[1] = <a href={ view_url(view, { view = "drive", folder = false, selected = false }) }
+            data-on:click__prevent={ nav_action({ view = "drive", folder = false, selected = false }) }>My Drive</a>
+        for i, crumb in ipairs(props.breadcrumbs) do
+            crumb_nodes[#crumb_nodes + 1] = <span class="crumb-sep" aria-hidden="true">/</span>
+            if i == #props.breadcrumbs then
+                crumb_nodes[#crumb_nodes + 1] = <span class="crumb-current">{ crumb.name }</span>
+            else
+                crumb_nodes[#crumb_nodes + 1] = <a href={ view_url(view, { view = "drive", folder = crumb.id, selected = false }) }
+                    data-on:click__prevent={ nav_action({ view = "drive", folder = crumb.id, selected = false }) }>{ crumb.name }</a>
+            end
+        end
+    end
+    heading = <nav class="breadcrumbs" aria-label="Folder path">{ crumb_nodes }</nav>
+end
+
+local trash_banner
+if view.view == "trash" and props.trash_count > 0 then
+    trash_banner = <div class="trash-bar">
+        <span>Items in Trash can be restored or deleted permanently.</span>
+        <form method="post" action="/trash/empty"
+            data-on:submit__prevent="@post('/trash/empty', {contentType: 'form'})">
+            { hidden_state() }
+            <button type="submit" class="btn danger-outline">Empty trash</button>
+        </form>
+    </div>
+end
+
+local feedback
+if props.error_message then
+    feedback = <p class="banner error" role="alert">{ props.error_message }</p>
+elseif props.notice then
+    feedback = <p class="banner notice" role="status">{ props.notice }</p>
+end
+
+local item_list
+if #props.items == 0 then
+    local empty_text = view.q ~= "" and "No files or folders match your search."
+        or view.view == "trash" and "Trash is empty."
+        or view.view == "starred" and "No starred items yet."
+        or "This folder is empty."
+    item_list = <div class="empty-state"><p>{ empty_text }</p></div>
+elseif view.layout == "grid" then
+    local tiles = {}
+    for _, item in ipairs(props.items) do
+        local is_selected = selected and selected.id == item.id
+        local open_overrides = item.kind == "folder" and item.trashed == 0
+            and { view = "drive", folder = item.id, q = "", selected = false }
+            or { selected = item.id }
+        local open_href = view_url(view, open_overrides)
+        local open_click = nav_action(open_overrides)
+        local select_href = view_url(view, { selected = item.id })
+        local select_click = nav_action({ selected = item.id })
+
+        local preview
+        if item.kind == "file" and item.mime_type:match("^image/") then
+            preview = <div class="tile-thumb"><img src={ "/files/" .. item.id .. "/download?inline=1" } alt="" loading="lazy" /></div>
+        else
+            preview = <div class="tile-icon">{ icons.for_item(item) }</div>
+        end
+
+        local star_btn
+        if item.trashed == 0 then
+            star_btn = <form class="inline-form" method="post" action={ "/items/" .. item.id .. "/star" }
+                data-on:submit__prevent={ "@post('/items/" .. item.id .. "/star', {contentType: 'form'})" }>
+                { hidden_state() }
+                <button type="submit" class="icon-btn"
+                    aria-label={ (item.starred == 1 and "Remove star from " or "Star ") .. item.name }
+                    aria-pressed={ item.starred == 1 and "true" or "false" }>
+                    { item.starred == 1 and icons.star_filled or icons.star }
+                </button>
+            </form>
+        end
+
+        tiles[#tiles + 1] = <article class={ is_selected and "tile selected" or "tile" } id={ "item-" .. item.id }>
+            <a class="tile-body" href={ open_href } data-on:click__prevent={ open_click }>
+                { preview }
+                <span class="tile-name">{ item.name }</span>
+            </a>
+            <div class="tile-foot">
+                <span class="tile-meta">{ item.kind == "folder" and "Folder" or item.size_label }</span>
+                <div class="tile-actions">
+                    { star_btn }
+                    <a class="text-link" href={ select_href } data-on:click__prevent={ select_click }>Details</a>
+                </div>
+            </div>
+        </article>
+    end
+    item_list = <div class="grid-view">{ tiles }</div>
+else
+    local rows = {}
+    for _, item in ipairs(props.items) do
+        local is_selected = selected and selected.id == item.id
+        local primary_overrides = item.kind == "folder" and item.trashed == 0
+            and { view = "drive", folder = item.id, q = "", selected = false }
+            or { selected = item.id }
+        local primary_href = view_url(view, primary_overrides)
+        local primary_click = nav_action(primary_overrides)
+        local details_href = view_url(view, { selected = item.id })
+        local details_click = nav_action({ selected = item.id })
+
+        local row_actions
+        if item.trashed == 1 then
+            row_actions = <>
+                <form class="inline-form" method="post" action={ "/items/" .. item.id .. "/restore" }
+                    data-on:submit__prevent={ "@post('/items/" .. item.id .. "/restore', {contentType: 'form'})" }>
+                    { hidden_state() }
+                    <button type="submit" class="text-btn">Restore</button>
+                </form>
+                <form class="inline-form" method="post" action={ "/items/" .. item.id .. "/delete" }
+                    data-on:submit__prevent={ "@post('/items/" .. item.id .. "/delete', {contentType: 'form'})" }>
+                    { hidden_state() }
+                    <button type="submit" class="text-btn danger">Delete</button>
+                </form>
+            </>
+        else
+            local download_link
+            if item.kind == "file" then
+                download_link = <a class="icon-btn" href={ "/files/" .. item.id .. "/download" }
+                    aria-label={ "Download " .. item.name } title="Download">{ icons.download }</a>
+            end
+            row_actions = <>
+                <form class="inline-form" method="post" action={ "/items/" .. item.id .. "/star" }
+                    data-on:submit__prevent={ "@post('/items/" .. item.id .. "/star', {contentType: 'form'})" }>
+                    { hidden_state() }
+                    <button type="submit" class="icon-btn"
+                        aria-label={ (item.starred == 1 and "Remove star from " or "Star ") .. item.name }
+                        aria-pressed={ item.starred == 1 and "true" or "false" }
+                        title={ item.starred == 1 and "Remove star" or "Star" }>
+                        { item.starred == 1 and icons.star_filled or icons.star }
+                    </button>
+                </form>
+                { download_link }
+                <a class="text-link" href={ details_href } data-on:click__prevent={ details_click }>Details</a>
+            </>
+        end
+
+        rows[#rows + 1] = <tr id={ "item-" .. item.id } class={ is_selected and "selected" or nil }>
+            <th scope="row" class="col-name">
+                <a class="item-link" href={ primary_href } data-on:click__prevent={ primary_click }>
+                    { icons.for_item(item) }
+                    <span>{ item.name }</span>
+                </a>
+            </th>
+            <td class="col-date">{ item.updated_at }</td>
+            <td class="col-size">{ item.size_label }</td>
+            <td class="col-actions"><div class="row-actions">{ row_actions }</div></td>
+        </tr>
+    end
+
+    item_list = <div class="table-wrap">
+        <table class="file-table">
+            <thead>
+                <tr>
+                    <th scope="col">Name</th>
+                    <th scope="col" class="col-date">Modified</th>
+                    <th scope="col" class="col-size">Size</th>
+                    <th scope="col" class="col-actions"><span class="sr-only">Actions</span></th>
+                </tr>
+            </thead>
+            <tbody>{ rows }</tbody>
+        </table>
+    </div>
+end
+
+local inspector
+if selected then
+    local close_href = view_url(view, { selected = false })
+    local close_click = nav_action({ selected = false })
+
+    local preview_block
+    if selected.is_image then
+        preview_block = <div class="preview-image">
+            <img src={ "/files/" .. selected.id .. "/download?inline=1" } alt={ selected.name } />
+        </div>
+    elseif selected.is_text and selected.trashed == 0 then
+        local save_url = "/files/" .. selected.id .. "/save"
+        preview_block = <form class="editor-form" method="post" action={ save_url }
+            data-on:submit__prevent={ "@post('" .. save_url .. "', {contentType: 'form'})" }>
+            { hidden_state() }
+            <label for="file-editor">Contents</label>
+            <textarea id="file-editor" name="content" rows="10" spellcheck="false">{ selected.preview_text or "" }</textarea>
+            <div class="form-row">
+                <button type="submit" class="btn primary">Save changes</button>
+                <a class="btn secondary" href={ "/files/" .. selected.id .. "/download" }>Download</a>
+            </div>
+        </form>
+    elseif selected.kind == "file" then
+        preview_block = <div class="inspector-actions">
+            <a class="btn primary" href={ "/files/" .. selected.id .. "/download" }>{ icons.download }<span>Download file</span></a>
+        </div>
+    end
+
+    local manage_forms
+    if selected.trashed == 1 then
+        manage_forms = <div class="inspector-section">
+            <div class="form-row">
+                <form method="post" action={ "/items/" .. selected.id .. "/restore" }
+                    data-on:submit__prevent={ "@post('/items/" .. selected.id .. "/restore', {contentType: 'form'})" }>
+                    { hidden_state() }
+                    <button type="submit" class="btn primary">Restore</button>
+                </form>
+                <form method="post" action={ "/items/" .. selected.id .. "/delete" }
+                    data-on:submit__prevent={ "@post('/items/" .. selected.id .. "/delete', {contentType: 'form'})" }>
+                    { hidden_state() }
+                    <button type="submit" class="btn danger-outline">Delete permanently</button>
+                </form>
+            </div>
+        </div>
+    else
+        local folder_options = {}
+        folder_options[1] = <option value="" selected={ selected.parent_id == nil }>My Drive</option>
+        for _, folder in ipairs(props.folders) do
+            if folder.id ~= selected.id then
+                folder_options[#folder_options + 1] = <option value={ tostring(folder.id) } selected={ selected.parent_id == folder.id }>{ folder.name }</option>
+            end
+        end
+
+        local open_folder_link
+        if selected.kind == "folder" then
+            local folder_overrides = { view = "drive", folder = selected.id, q = "", selected = false }
+            open_folder_link = <a class="btn secondary" href={ view_url(view, folder_overrides) }
+                data-on:click__prevent={ nav_action(folder_overrides) }>Open folder</a>
+        elseif selected.is_image then
+            open_folder_link = <a class="btn secondary" href={ "/files/" .. selected.id .. "/download" }>Download</a>
+        end
+
+        manage_forms = <>
+            <form class="inspector-section" method="post" action={ "/items/" .. selected.id .. "/rename" }
+                data-on:submit__prevent={ "@post('/items/" .. selected.id .. "/rename', {contentType: 'form'})" }>
+                { hidden_state() }
+                <label for="rename-input">Rename</label>
+                <div class="input-group">
+                    <input id="rename-input" type="text" name="name" value={ selected.name } maxlength="120" required />
+                    <button type="submit" class="btn secondary">Rename</button>
+                </div>
+            </form>
+            <form class="inspector-section" method="post" action={ "/items/" .. selected.id .. "/move" }
+                data-on:submit__prevent={ "@post('/items/" .. selected.id .. "/move', {contentType: 'form'})" }>
+                { hidden_state() }
+                <label for="move-select">Location</label>
+                <div class="input-group">
+                    <select id="move-select" name="target_folder">{ folder_options }</select>
+                    <button type="submit" class="btn secondary">Move</button>
+                </div>
+            </form>
+            <div class="inspector-section form-row">
+                { open_folder_link }
+                <form method="post" action={ "/items/" .. selected.id .. "/star" }
+                    data-on:submit__prevent={ "@post('/items/" .. selected.id .. "/star', {contentType: 'form'})" }>
+                    { hidden_state() }
+                    <button type="submit" class="btn secondary">{ selected.starred == 1 and "Remove star" or "Add star" }</button>
+                </form>
+                <form method="post" action={ "/items/" .. selected.id .. "/trash" }
+                    data-on:submit__prevent={ "@post('/items/" .. selected.id .. "/trash', {contentType: 'form'})" }>
+                    { hidden_state() }
+                    <button type="submit" class="btn danger-outline">Move to trash</button>
+                </form>
+            </div>
+        </>
+    end
+
+    local kind_meta
+    if selected.kind == "folder" then
+        local count = selected.child_count or 0
+        kind_meta = count .. (count == 1 and " item" or " items")
+    else
+        kind_meta = selected.mime_type
+    end
+
+    inspector = <aside class="inspector" aria-label="Item details">
+        <header class="inspector-header">
+            <div class="inspector-title">
+                { icons.for_item(selected) }
+                <h2>{ selected.name }</h2>
+            </div>
+            <a class="icon-btn" href={ close_href } data-on:click__prevent={ close_click } aria-label="Close details">{ icons.close }</a>
+        </header>
+        <dl class="meta-list">
+            <div><dt>Type</dt><dd>{ kind_meta }</dd></div>
+            <div><dt>Size</dt><dd>{ selected.size_label }</dd></div>
+            <div><dt>Modified</dt><dd>{ selected.updated_at }</dd></div>
+        </dl>
+        { preview_block }
+        { manage_forms }
+    </aside>
+end
+
+local sync_signals = "$view = " .. js_str(view.view)
+    .. "; $folder = " .. (view.folder and tostring(view.folder) or "0")
+    .. "; $q = " .. js_str(view.q)
+    .. "; $sort = " .. js_str(view.sort)
+    .. "; $layout = " .. js_str(view.layout)
+    .. "; $selected = " .. (view.selected and tostring(view.selected) or "0")
+
+return <div id="drive-workspace" class={ selected and "workspace has-inspector" or "workspace" } data-init={ sync_signals }>
+    <div class="workspace-main">
+        <div class="toolbar">
+            { heading }
+            <div class="toolbar-controls">
+                <label class="sort-control">
+                    <span class="sr-only">Sort by</span>
+                    <select aria-label="Sort by" data-bind="sort"
+                        data-on:change="queueMicrotask(() => document.getElementById('drive-filter-form').requestSubmit())">
+                        <option value="name" selected={ view.sort == "name" }>Name</option>
+                        <option value="updated" selected={ view.sort == "updated" }>Modified</option>
+                        <option value="size" selected={ view.sort == "size" }>Size</option>
+                    </select>
+                </label>
+                <div class="layout-toggle" role="group" aria-label="Layout">
+                    <a href={ view_url(view, { layout = "list" }) }
+                        aria-current={ view.layout == "list" and "true" or nil }
+                        aria-label="List view" title="List view"
+                        data-on:click__prevent={ nav_action({ layout = "list" }) }>{ icons.list }</a>
+                    <a href={ view_url(view, { layout = "grid" }) }
+                        aria-current={ view.layout == "grid" and "true" or nil }
+                        aria-label="Grid view" title="Grid view"
+                        data-on:click__prevent={ nav_action({ layout = "grid" }) }>{ icons.grid }</a>
+                </div>
+            </div>
+        </div>
+        { feedback }
+        { trash_banner }
+        { item_list }
+    </div>
+    { inspector }
+</div>

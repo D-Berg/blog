@@ -306,6 +306,7 @@ return <><!DOCTYPE html>
                             { "`examples/flask_templates`", "`http://127.0.0.1:6974`", "LSX templates, static CSS, and missing-template errors" },
                             { "`examples/json-api`", "`http://127.0.0.1:6976`", "JSON responses, request decoding, and field validation" },
                             { "`examples/relay`", "`http://127.0.0.1:6977`", "Datastar incident desk backed by SQLite, live search, and streamed drills" },
+                            { "`examples/drive`", "`http://127.0.0.1:6978`", "Cloud file manager with folders, multipart uploads, downloads, previews, and trash" },
                             { "`examples/etlua_templating`", "`http://127.0.0.1:8000`", "Rendering with the preloaded `etlua` module" },
                         },
                     },

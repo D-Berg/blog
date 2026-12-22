@@ -1,7 +1,7 @@
 local counts = ...
 
 return <dl id="queue-counts" class="counts" aria-label="Incident totals">
-        <div><dt><i class="metric-dot open"></i>Open</dt><dd>{ counts.open }</dd></div>
-        <div><dt><i class="metric-dot acknowledged"></i>Acknowledged</dt><dd>{ counts.acknowledged }</dd></div>
-        <div><dt><i class="metric-dot resolved"></i>Resolved</dt><dd>{ counts.resolved }</dd></div>
+        <div><dt>Open</dt><dd class="count-open">{ counts.open }</dd></div>
+        <div><dt>Acknowledged</dt><dd>{ counts.acknowledged }</dd></div>
+        <div><dt>Resolved</dt><dd>{ counts.resolved }</dd></div>
     </dl>

@@ -1,12 +1,24 @@
 return <><!DOCTYPE html>
 <html lang="en">
-    <head>
-        <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
-        <title>404</title>
-    </head>
-    <body>
-        <h1>YOU DID SOMETHING STUPID</h1>
-    </body>
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Not found — Daniel Berg</title>
+    <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+    <header class="header">
+        <div class="container header-inner">
+            <a class="brand" href="/">Daniel Berg</a>
+        </div>
+    </header>
+    <main class="container">
+        <article class="blog-post">
+            <h1>Page not found</h1>
+            <p>The page you requested does not exist.</p>
+            <p><a href="/">Return home</a></p>
+        </article>
+    </main>
+</body>
 </html>
 </>

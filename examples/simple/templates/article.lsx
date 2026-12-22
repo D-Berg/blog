@@ -4,34 +4,30 @@ return <><!DOCTYPE html>
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>{ props.title or props.name }</title>
-    <link rel="stylesheet" href="../style.css" />
+    <title>{ (props.title or props.name) .. " — Daniel Berg" }</title>
+    <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-    <header>
-        <div class="container">
-            <h1>My Blog</h1>
-            <nav>
-                <ul>
-                    <li><a href="/">Home</a></li>
-                    <li><a href="/about">About</a></li>
-                    <li><a href="/contact">Contact</a></li>
-                </ul>
+    <header class="header">
+        <div class="container header-inner">
+            <a class="brand" href="/">Daniel Berg</a>
+            <nav aria-label="Primary">
+                <a href="/">Writing</a>
             </nav>
         </div>
     </header>
-    <main>
-        <div class="container">
-            <article class="blog-post">
-                <h2>{ props.title or props.name }</h2>
-                <p class="date">{ props.date or "" }</p>
-                <div class="content">{ props.content or "" }</div>
-                <a href="/">&lt;- Back to Blog</a>
-            </article>
-        </div>
+    <main class="container">
+        <article class="blog-post">
+            <a class="back-link" href="/">All writing</a>
+            <h1>{ props.title or props.name }</h1>
+            <time class="date" datetime={ props.date or "" }>{ props.date or "" }</time>
+            <div class="content"><p>{ props.content or "" }</p></div>
+        </article>
     </main>
-    <footer>
-        <p>&copy; { os.date("%Y") } My Blog. All rights reserved.</p>
+    <footer class="footer">
+        <div class="container">
+            <p>&copy; { os.date("%Y") .. " Daniel Berg" }</p>
+        </div>
     </footer>
 </body>
 </html>

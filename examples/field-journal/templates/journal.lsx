@@ -1,8 +1,7 @@
-local twig = require("twig")
 local props = ...
 local story = props.story
 local featured = props.featured
-local title = story and story.title or (props.about and "About the journal" or "The Long Way")
+local title = story and (story.title .. " — The Long Way") or (props.about and "About — The Long Way" or "The Long Way")
 local content
 
 if story then
@@ -18,48 +17,57 @@ if story then
 
     content = <article class="story">
         <a class="back" href="/#dispatches">All dispatches</a>
-        <p class="eyebrow">{ story.terrain } <span aria-hidden="true">/</span> { story.date }</p>
-        <h1>{ story.title }</h1>
-        <p class="lede">{ story.summary }</p>
+        <header class="story-header">
+            <h1>{ story.title }</h1>
+            <p class="story-meta">{ story.terrain .. " · " .. story.date }</p>
+            <p class="lede">{ story.summary }</p>
+        </header>
         { cover }
         <div class="prose">{ paragraphs }</div>
     </article>
 elseif props.about then
     content = <article class="story">
-        <p class="eyebrow">About the journal</p>
-        <h1>Time outside, written down.</h1>
+        <header class="story-header">
+            <h1>About</h1>
+        </header>
         <div class="prose">
-            <p>The Long Way follows the edges of the Pacific Northwest, one slow walk at a time. These dispatches are fictional field notes about the things we notice when we keep a little time open.</p>
-            <p>The journal begins at a ridgeline, drops to the coast, and climbs back into the cedars.</p>
+            <p>The Long Way collects trail notes from the Pacific Northwest — ridges, shorelines, and second-growth forest roads walked at an unhurried pace.</p>
+            <p>Dispatches begin above the reservoir, drop to the coast at low tide, and follow old logging grades back under the cedars.</p>
         </div>
-        <a class="button" href="/#dispatches">Read the journal</a>
+        <p class="about-link"><a href="/#dispatches">Read the dispatches</a></p>
     </article>
 else
     local rows = {}
     for _, entry in ipairs(props.stories) do
         rows[#rows + 1] = <li>
             <a class="entry" href={ "/journal/" .. entry.slug }>
-                <span class="entry-meta"><strong>{ entry.terrain }</strong><span>{ entry.date }</span></span>
-                <div><h3>{ entry.title }</h3><p>{ entry.summary }</p></div>
+                <span class="entry-meta">
+                    <span class="entry-date">{ entry.date }</span>
+                    <span>{ entry.terrain }</span>
+                </span>
+                <div>
+                    <h3>{ entry.title }</h3>
+                    <p>{ entry.summary }</p>
+                </div>
             </a>
         </li>
     end
 
     content = <>
-        <section class="hero" aria-labelledby="intro">
-            <div class="hero-copy">
-                <p class="eyebrow">A Pacific Northwest field journal</p>
-                <h1 id="intro">The Long<br />Way.</h1>
-                <p class="lede">Field notes from the ridges, shorelines, and quiet stretches in between.</p>
-                <a class="button" href={ "/journal/" .. featured.slug }>Read the latest dispatch</a>
+        <section class="lead" aria-labelledby="lead-title">
+            <div class="lead-copy">
+                <h1 id="lead-title">{ featured.title }</h1>
+                <p class="story-meta">{ featured.terrain .. " · " .. featured.date }</p>
+                <p class="lede">{ featured.summary }</p>
+                <a class="read-link" href={ "/journal/" .. featured.slug }>Read dispatch</a>
             </div>
-            <figure class="hero-figure">
+            <figure class="lead-figure">
                 <img src={ featured.image } alt={ featured.alt } width="1536" height="1024" fetchpriority="high" />
                 <figcaption><span>Above the reservoir</span><span>{ featured.date }</span></figcaption>
             </figure>
         </section>
         <section class="dispatches" id="dispatches" aria-labelledby="dispatches-title">
-            <h2 id="dispatches-title">Recent dispatches</h2>
+            <h2 id="dispatches-title">Dispatches</h2>
             <ul class="entries">{ rows }</ul>
         </section>
     </>
@@ -70,21 +78,22 @@ return <><!DOCTYPE html>
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="A fictional Pacific Northwest field journal." />
+    <meta name="description" content="Field notes from ridges, shorelines, and forest trails in the Pacific Northwest." />
     <title>{ title }</title>
     <link rel="stylesheet" href="/assets/journal.css" />
-    { twig.raw(twig.datastar.script()) }
 </head>
 <body>
-    <header class="masthead wrap">
-        <a class="wordmark" href="/">The Long Way</a>
-        <nav aria-label="Primary">
-            <a href="/#dispatches">Dispatches</a>
-            <a href="/about" aria-current={ props.about and "page" or false }>About</a>
-        </nav>
+    <header class="masthead">
+        <div class="wrap masthead-inner">
+            <a class="wordmark" href="/">The Long Way</a>
+            <nav aria-label="Primary">
+                <a href="/#dispatches">Dispatches</a>
+                <a href="/about" aria-current={ props.about and "page" or false }>About</a>
+            </nav>
+        </div>
     </header>
     <main class="wrap">{ content }</main>
-    <footer class="footer wrap"><span>The Long Way</span><span>A fictional field journal</span></footer>
+    <footer class="footer wrap"><span>The Long Way</span><span>Pacific Northwest field notes</span></footer>
 </body>
 </html>
 </>

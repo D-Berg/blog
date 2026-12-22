@@ -10,16 +10,17 @@ Use Zig 0.17.1 and check out `zlua` alongside this repository at `../zlua`. The 
 nix develop
 zig build
 zig build test
-zig build run -- examples/simple
+zig build run -- init my-site
+zig build run -- --debug my-site
 ```
 
-The simple example listens on port 6969. A site needs a `main.lua` entry point. Its optional `config.lua` can set `address` and `port`, which default to `127.0.0.1:8000`.
+`twig init [dir]` scaffolds `main.lua`, `config.lua`, `templates/index.lsx`, `static/style.css`, `.luarc.json`, and `types/twig.d.lua` without overwriting existing files. The simple example listens on port 6969. A site needs a `main.lua` entry point. Its optional `config.lua` can set `address` and `port`, which default to `127.0.0.1:8000`.
 
-## Lua editor support
+## Lua and LSX editor support
 
-Open the repository root in an editor configured for LuaLS. The root `.luarc.json` loads the Twig definitions so `require("twig")` resolves in Lua files and route handlers get request and response types.
+Open the repository root in an editor configured for LuaLS. The root `.luarc.json` loads the Twig definitions so `require("twig")` resolves in Lua files and route handlers get request and response types. Run `twig lsp` as an editor language server for `.lsx` files to get LSX syntax diagnostics, completions for `twig.*`, HTML tags, and Datastar attributes, and LuaLS forwarding.
 
-For a site in a separate workspace, export the embedded definitions with `twig --types > types/twig.d.lua` (or copy [the Twig definitions](types/twig.d.lua)) into the site's `types/` directory and add `"./types"` to `workspace.library` in its `.luarc.json`. Twig provides the actual module when it runs the site.
+For a site in a separate workspace, `twig init` generates `.luarc.json` and `types/twig.d.lua` automatically, or export the embedded definitions manually with `twig types > types/twig.d.lua`. Twig provides the actual module when it runs the site.
 
 ## Twig demo sites
 
@@ -88,7 +89,7 @@ Register `twig.error_handler(404, handler)` for unmatched routes and missing sta
 
 ### Testing a site
 
-Run `twig --test path/to/site` to execute the site's `test.lua`. The script receives an in-memory HTTP client as its first argument. It can call `client:get(path, options?)`, `client:post(path, options?)`, or `client:request(method, path, options?)`. Responses include `status`, `body`, and lowercase `headers`. Use `follow_redirects = true` to follow site-relative redirects such as `/contact?submitted=1`.
+Run `twig test path/to/site` to execute the site's `test.lua`. The script receives an in-memory HTTP client as its first argument. It can call `client:get(path, options?)`, `client:post(path, options?)`, or `client:request(method, path, options?)`. Responses include `status`, `body`, and lowercase `headers`. Use `follow_redirects = true` to follow site-relative redirects such as `/contact?submitted=1`.
 
 ```lua
 local client = ...
@@ -97,7 +98,7 @@ assert(response.status == 303)
 assert(response.headers.location == "/contact?submitted=1")
 ```
 
-Run the [Common Kiln booking test](examples/common-kiln/test.lua) with `zig build run -- --test examples/common-kiln`.
+Run the [Common Kiln booking test](examples/common-kiln/test.lua) with `zig build run -- test examples/common-kiln`.
 
 ## JSON requests and responses
 
@@ -129,7 +130,7 @@ Twig keeps up to 256 compiled templates per Lua state. A site reload clears that
 
 ## Debug request errors
 
-`--debug` shows a read-only diagnostic page (with Rust-style LSX error snippets and Lua tracebacks) in the browser when a handler, template, or `main.lua` reload fails, enables browser live reload, logs HTTP requests with durations, and prints registered routes on startup. Try `/error` in the routing demo or `/template-error` in the templates demo. Twig returns HTTP 500 and continues serving requests. With debug mode off, Twig logs the error and serves the site's custom 500 response or its generic 500 page. Failures after a response stream starts also go to the server log. [Flask debugging guide](https://flask.palletsprojects.com/en/stable/debugging/)
+`--debug` (disable with `-/debug`) shows a read-only diagnostic page (with Rust-style LSX error snippets and Lua tracebacks) in the browser when a handler, template, or `main.lua` reload fails, enables browser live reload, logs HTTP requests with durations, and prints registered routes on startup. Try `/error` in the routing demo or `/template-error` in the templates demo. Twig returns HTTP 500 and continues serving requests. With debug mode off, Twig logs the error and serves the site's custom 500 response or its generic 500 page. Failures after a response stream starts also go to the server log. [Flask debugging guide](https://flask.palletsprojects.com/en/stable/debugging/)
 
 ## Datastar
 

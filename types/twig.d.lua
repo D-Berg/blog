@@ -40,7 +40,7 @@
 ---@field body string Response body.
 ---@field headers table<string, string|string[]|nil> Headers keyed by lowercase name.
 
----Passed to the site's test.lua as its first argument under twig --test.
+---Passed to the site's test.lua as its first argument under twig test.
 ---@class Twig.TestClient
 local test_client = {}
 

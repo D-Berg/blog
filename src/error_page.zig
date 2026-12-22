@@ -57,18 +57,17 @@ fn writeDebugPage(
         \\</style>
         \\</head>
         \\<body><main>
-        \\<p>Twig development server</p>
         \\<h1>500 Internal Server Error</h1>
         \\<p><code>
     );
     try writeEscaped(out, method);
     try out.writeAll(" ");
     try writeEscaped(out, path);
-    try out.writeAll("</code></p><h2>Diagnostic</h2><pre>");
+    try out.writeAll("</code></p><pre>");
     try writeEscaped(out, message);
     try out.writeAll("</pre>");
     if (live_reload) {
-        try out.writeAll("<p class=\"hint\">Fix the error and save — this page will reload automatically.</p>");
+        try out.writeAll("<p class=\"hint\">Page reloads automatically on save.</p>");
         try out.writeAll(live_reload_script);
     }
     try out.writeAll("</main></body></html>\n");

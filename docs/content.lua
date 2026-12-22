@@ -203,6 +203,9 @@ zig build test]],
                         code = [[my-site/
   config.lua        -- Optional address, port, and max_streams
   main.lua          -- Required entry point that registers routes
+  .luarc.json       -- LuaLS configuration
+  types/
+    twig.d.lua      -- Embedded Twig type definitions
   templates/        -- LSX templates rendered by twig.render()
     index.lsx
   static/           -- Files served by twig.static()
@@ -216,7 +219,17 @@ zig build test]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Create `config.lua`, `main.lua`, and an LSX template in `templates/home.lsx`.",
+                        text = "Scaffold a new site directory with `twig init`. Existing files are never overwritten.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "sh",
+                        code = [[twig init my-site
+twig --debug my-site]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Or create `config.lua`, `main.lua`, and an LSX template manually:",
                     },
                     {
                         kind = "code",
@@ -292,6 +305,7 @@ return <><!DOCTYPE html>
                             { "`examples/flask_routing`", "`http://127.0.0.1:6973`", "URL parameters, GET/POST on one path, and Lua error tracebacks" },
                             { "`examples/flask_templates`", "`http://127.0.0.1:6974`", "LSX templates, static CSS, and missing-template errors" },
                             { "`examples/json-api`", "`http://127.0.0.1:6976`", "JSON responses, request decoding, and field validation" },
+                            { "`examples/relay`", "`http://127.0.0.1:6977`", "Datastar incident desk backed by SQLite, live search, and streamed drills" },
                             { "`examples/etlua_templating`", "`http://127.0.0.1:8000`", "Rendering with the preloaded `etlua` module" },
                         },
                     },
@@ -314,21 +328,27 @@ return <><!DOCTYPE html>
                     {
                         kind = "code",
                         lang = "sh",
-                        code = [=[twig [init [dir]] | [--debug] [--test] [--types] [--lsp] [--version] [site-directory]
-zig build run -- [init [dir]] | [--debug] [--test] [--types] [--lsp] [--version] [site-directory]]=],
+                        code = [=[twig [serve] [--debug | -/debug] [site-directory]
+twig init [dir]
+twig test [site-directory]
+twig types
+twig lsp
+twig version
+twig help]=],
                     },
                     {
                         kind = "table",
-                        headers = { "Argument", "Behavior" },
+                        headers = { "Command / Flag", "Behavior" },
                         rows = {
+                            { "`serve [dir]`", "Starts the server for `dir` (default command when omitted; `dir` defaults to `.`)." },
                             { "`init [dir]`", "Scaffolds a starter site (`main.lua`, `config.lua`, `templates/`, `static/`, `.luarc.json`, `types/twig.d.lua`) and exits." },
-                            { "`--debug`", "Enables live browser reload, logs HTTP requests with durations, prints registered routes, enables `twig.log.debug`, and shows formatted diagnostics in the browser on HTTP 500 errors." },
-                            { "`--test`", "Runs the site's `test.lua` with an in-memory HTTP client and exits." },
-                            { "`--types`", "Prints the embedded `twig.d.lua` LuaLS type definitions to stdout and exits." },
-                            { "`-v`, `--version`", "Prints the version string and exits." },
-                            { "`-h`, `--help`", "Prints usage text and exits." },
-                            { "`--`", "Stops option parsing so a site directory starting with `-` can be passed." },
-                            { "`site-directory`", "Path to the site directory containing `main.lua`. Defaults to `.`." },
+                            { "`test [dir]`", "Runs the site's `test.lua` with an in-memory HTTP client and exits." },
+                            { "`types`", "Prints the embedded `twig.d.lua` LuaLS type definitions to stdout and exits." },
+                            { "`lsp`", "Starts the built-in LSX language server over stdio (diagnostics, completions, hover, and LuaLS forwarding)." },
+                            { "`version`", "Prints the version string and exits." },
+                            { "`help`", "Prints usage text and exits." },
+                            { "`--debug`, `-/debug`", "Enables (`--debug`) or disables (`-/debug`) live browser reload, request duration logs, startup route listing, `twig.log.debug`, and browser HTTP 500 diagnostics." },
+                            { "`--`", "Stops command and flag parsing so a site directory starting with `-` or matching a subcommand name can be passed." },
                         },
                     },
                 },
@@ -376,11 +396,27 @@ zig build run -- [init [dir]] | [--debug] [--test] [--types] [--lsp] [--version]
                     },
                     {
                         kind = "p",
-                        text = "When any file is edited, added, atomically replaced, or deleted, the server increments a site revision counter. Each worker checks that revision before dispatching a request and rebuilds its Lua state from `main.lua`. If reloading fails due to a syntax or runtime error, the worker logs a warning and keeps serving its previous working state.",
+                        text = "When any watched file is edited, added, atomically replaced, or deleted, Twig increments a site revision counter. Each worker checks that revision before dispatching a request and rebuilds its Lua state from `main.lua`. If reloading fails, the worker logs a warning and keeps serving its previous working state.",
                     },
                     {
                         kind = "p",
-                        text = "With `--debug`, unhandled Lua errors in handlers or LSX templates return HTTP 500 with `Cache-Control: no-store` and a formatted traceback in the response body. In normal mode, Twig logs the error and serves the site's custom 500 response or its generic 500 page. Errors after a streaming response begins go to the server log.",
+                        text = "With `--debug`, Twig prints registered routes at startup, logs each HTTP request with its duration, injects a live-reload script on `GET` HTML responses via `/_twig/reload`, and serves an HTTP 500 diagnostic page (`Cache-Control: no-store`) for handler failures, LSX syntax errors, and `main.lua` reload errors. Saving a fix reloads open tabs automatically.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "text",
+                        label = "LSX syntax error output",
+                        code = [[error: mismatched closing tag `</h2>`, expected `</h1>`
+ --> templates/index.lsx:2:21
+  |
+2 | return <div><h1>oops</h2></div>
+  |                     ^^^^^ expected `</h1>`
+  |
+note: opening `<h1>` starts here
+ --> templates/index.lsx:2:13
+  |
+2 | return <div><h1>oops</h2></div>
+  |             ^^^]],
                     },
                 },
             },
@@ -390,7 +426,7 @@ zig build run -- [init [dir]] | [--debug] [--test] [--types] [--lsp] [--version]
                 blocks = {
                     {
                         kind = "p",
-                        text = "Twig compiles `main.lua` and executes it in one Lua 5.5 state before listening. The pool grows up to `4 * cpu_count` states when concurrent requests need them. Each new state runs `main.lua` to register its routes. If initialization fails, requests wait for an existing state.",
+                        text = "Twig compiles `main.lua` and executes it in one Lua 5.5 state (running generational GC) before listening. The LIFO worker pool grows up to `4 * cpu_count` states when concurrent requests need them. Static routes match against a read-only route snapshot without leasing a Lua state, and request fields (`headers`, `query`, `form`, `params`) are materialized lazily when a handler reads them.",
                     },
                     {
                         kind = "note",
@@ -666,7 +702,7 @@ end)]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Save a `test.lua` alongside `main.lua` and run `twig --test path/to/site`. The test script gets a client as its first argument. Requests go through Twig's normal HTTP handling in a single app worker and a failing Lua assertion makes the command exit with an error.",
+                        text = "Save a `test.lua` alongside `main.lua` and run `twig test path/to/site`. The test script gets a client as its first argument. Requests go through Twig's normal HTTP handling in a single app worker and a failing Lua assertion makes the command exit with an error.",
                     },
                     {
                         kind = "code",
@@ -858,7 +894,7 @@ assert(json.encode(values.tags) == "[]")]=],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Call `twig.render(path, props)` with a path relative to the site directory. Twig reads the `.lsx` file (up to 4 MiB), transpiles its embedded HTML tags into Lua tables, executes the chunk with `props` as its first vararg (`...`), and renders the returned node tree to an HTML string.",
+                        text = "Call `twig.render(path, props)` with a path relative to the site directory. Twig reads the `.lsx` file (up to 4 MiB), folds static HTML subtrees at transpile time, caches the compiled Lua function per worker state (up to 256 templates), executes it with `props` as its first vararg (`...`), and renders the returned node tree to an HTML string in Zig. Runtime Lua errors preserve the original `.lsx` line numbers.",
                     },
                     {
                         kind = "code",
@@ -981,11 +1017,15 @@ return <><!DOCTYPE html>
             },
             {
                 id = "transpiler-notes",
-                title = "LSX Lua subset notes",
+                title = "LSX Lua subset and diagnostics",
                 blocks = {
                     {
                         kind = "p",
-                        text = "The LSX transpiler parses standard Lua blocks (`if`, `for`, `while`, `local`, `function`, `break`, `return`, assignments, and calls). A few Lua constructs are not handled by the LSX transpiler: `do ... end`, `repeat ... until`, `goto` / `::label::`, and extended long strings `[=[...]=]`. Bind conditional tags to a local variable in Lua before interpolating them inside `{ ... }`, since child expressions do not transpile nested tags. Keep complex logic in `.lua` modules and pass prepared data in `props`.",
+                        text = "The LSX transpiler parses standard Lua blocks (`if`, `for`, `while`, `local`, `function`, `break`, `return`, assignments, calls, and nested tags inside `{ ... }` expressions). A few Lua constructs are not handled by the LSX transpiler: `do ... end`, `repeat ... until`, `goto` / `::label::`, and extended long strings `[=[...]=]`. Keep complex logic in `.lua` modules and pass prepared data in `props`.",
+                    },
+                    {
+                        kind = "p",
+                        text = "Syntax errors report the exact file, line, column, offending span, and (for mismatched or unclosed tags) the opening tag location in both server logs, the `--debug` error page, and `twig lsp`.",
                     },
                 },
             },
@@ -1063,7 +1103,7 @@ twig.static("/", "public")]],
                         items = {
                             "Path traversal segments (`.` and `..`), backslashes (`\\`), and NUL bytes are rejected with `404 Not Found`.",
                             "Missing files and directory paths return `404 Not Found` (`text/plain; charset=utf-8`).",
-                            "Twig streams regular files, rejects paths through symlinks inside the static directory, and sends an `ETag` with each file.",
+                            "Twig matches static routes against a read-only route snapshot without leasing a Lua worker state, streams regular files, rejects paths through symlinks inside the static directory, and sends an `ETag` with each file.",
                             "Response `Content-Type` is inferred from the file extension using Twig's extension map (`.css`, `.js`, `.html`, `.svg`, `.jpg`/`.jpeg`, `.xml`, `.lsx`) with fallback sniffing.",
                         },
                     },
@@ -1260,7 +1300,7 @@ local pg = twig.db.open("postgres://user:password@127.0.0.1:5432/mydb")]],
                         kind = "table",
                         headers = { "Location & driver", "Status", "Behavior and guidance" },
                         rows = {
-                            { "Top-level `main.lua` with file-backed SQLite", "Safe (recommended)", "Each worker opens its own handle to the same database file with WAL mode and a 5-second busy timeout. Run idempotent schema setup (`CREATE TABLE IF NOT EXISTS ...`) once at top level." },
+                            { "Top-level `main.lua` with file-backed SQLite", "Safe (recommended)", "Each worker opens its own handle to the same database file with WAL mode (`synchronous = NORMAL`, `temp_store = MEMORY`), a 5-second busy timeout, and a per-connection cache of up to 128 prepared statements. SQLite database, WAL, SHM, and journal files are ignored by hot reload. Run idempotent schema setup (`CREATE TABLE IF NOT EXISTS ...`) once at top level." },
                             { "Inside a route handler with `local db <close> = twig.db.open(...)`", "Safe", "Closes deterministically when the handler returns or errors. Recommended for PostgreSQL when you want to avoid keeping up to `4 * cpu_count` persistent connections open, or to recover cleanly across database restarts." },
                             { "Top-level `main.lua` with PostgreSQL", "Use with care", "Opens up to `4 * cpu_count` persistent TCP connections (one per initialized Lua state). Ensure PostgreSQL `max_connections` (or a pooler such as PgBouncer) allows this, and note that a dropped top-level connection is not auto-reconnected." },
                             { "Top-level `main.lua` with SQLite `:memory:`", "Unsafe for shared state", "Each worker gets its own separate in-memory database. Writes on one worker are invisible to other workers, and file-change reloads wipe all `:memory:` databases. Use `:memory:` only for isolated per-request scratch queries or tests." },
@@ -1372,13 +1412,23 @@ end)]],
                     },
                     {
                         kind = "p",
-                        text = "For a site stored in a separate repository, export the embedded definitions with `twig --types` into the site's `types/` directory and add `\"./types\"` to `workspace.library` in its `.luarc.json`. Twig supplies the runtime `twig` module automatically.",
+                        text = "For a site stored in a separate repository, `twig init` creates `.luarc.json` and `types/twig.d.lua` automatically. To refresh the definitions manually, export them with `twig types`:",
                     },
                     {
                         kind = "code",
                         lang = "sh",
                         code = [[mkdir -p types
-twig --types > types/twig.d.lua]],
+twig types > types/twig.d.lua]],
+                    },
+                },
+            },
+            {
+                id = "lsx-lsp",
+                title = "LSX language server",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Run `twig lsp` as an editor language server for `.lsx` files. It reports LSX syntax diagnostics at the exact line and column, provides completions and hover docs for `twig.*` (`twig.json`, `twig.db`, `twig.datastar`, `twig.log`), HTML tags, Datastar attributes, and local LSX components, and forwards Lua expressions to `lua-language-server` when installed.",
                     },
                 },
             },

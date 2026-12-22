@@ -84,7 +84,7 @@ function json.array(values) end
 ---@class Twig.Datastar
 local datastar = {}
 
----Return the script markup for Twig's bundled Datastar client and optional debug Inspector.
+---Return the script markup for Twig's bundled Datastar client and, in `--debug` mode, the built-in Datastar Inspector.
 ---@return string html
 function datastar.script() end
 

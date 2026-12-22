@@ -1162,7 +1162,7 @@ curl -i "$url" -H "If-None-Match: $etag"]],
                     },
                     {
                         kind = "p",
-                        text = "To enable the Datastar Inspector, save your Datastar Pro `datastar-inspector.js` beside the site's `main.lua` and start Twig with `--debug`. The same helper loads and mounts the Inspector.",
+                        text = "Start Twig with `--debug` to load Twig's built-in Datastar Inspector automatically on pages that call `twig.datastar.script()`. Press `Alt+D` or click **Inspector** to inspect and edit signals, apply JSON patches, watch fetch and patch events, and highlight `data-*` elements. Placing a custom `datastar-inspector.js` beside `main.lua` overrides the built-in inspector.",
                     },
                     {
                         kind = "code",
@@ -1569,9 +1569,9 @@ journalctl --user -u twig.service -f]],
                     {
                         kind = "api",
                         signature = "twig.datastar.script()",
-                        summary = "Return the script tags for Twig's bundled Datastar v1.0.5 client and the optional debug Inspector.",
+                        summary = "Return the script tags for Twig's bundled Datastar v1.0.5 client and, in `--debug` mode, the built-in Datastar Inspector.",
                         details = {
-                            "Always includes the bundled client at `/_twig/datastar-1.0.5.js`. Includes the Inspector when Twig starts with `--debug` and finds `datastar-inspector.js` beside `main.lua`.",
+                            "Always includes the bundled client at `/_twig/datastar-1.0.5.js`. When Twig starts with `--debug`, also includes `/_twig/datastar-inspector.js` (Twig's built-in inspector, or a site-local `datastar-inspector.js` beside `main.lua` if present).",
                         },
                     },
                     {

@@ -146,7 +146,7 @@ local twig = require("twig")
 
 The JavaScript and its license are vendored in `src/vendor/datastar`. The vendored bundle omits the upstream source-map reference. [Datastar v1.0.5](https://github.com/starfederation/datastar/releases/tag/v1.0.5)
 
-To enable the Inspector, save your Datastar Pro `datastar-inspector.js` beside the site's `main.lua` and start Twig with `--debug`. `twig.datastar.script()` then loads and mounts the Inspector on pages that use the helper. [Datastar Inspector](https://data-star.dev/pro#datastar-inspector)
+Start Twig with `--debug` to load Twig's built-in Datastar Inspector automatically on pages that call `twig.datastar.script()`. Press `Alt+D` or click **Inspector** in the bottom-right corner to inspect and edit signals, apply JSON merge patches, view Datastar fetch and SSE patch events, and highlight `data-*` elements. Placing a custom `datastar-inspector.js` beside `main.lua` overrides the built-in inspector.
 
 Use `twig.datastar.signals(request)` to read the decoded signal table from requests with `Datastar-Request: true`. Twig reads the `datastar` query field for GET, HEAD, and DELETE, or an `application/json` body for other methods. JSON objects and arrays become Lua tables, and JSON null becomes `twig.json_null`. The helper returns `nil` for ordinary requests and an empty table for Datastar requests without signals. Twig returns `400` for malformed signals.
 

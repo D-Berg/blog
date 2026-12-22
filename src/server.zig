@@ -25,6 +25,7 @@ const datastar_bundle = "/*!\n" ++ @embedFile("vendor/datastar/LICENSE.md") ++ "
     @embedFile("vendor/datastar/datastar.js");
 const datastar_inspector_filename = "datastar-inspector.js";
 const datastar_inspector_path = "/_twig/" ++ datastar_inspector_filename;
+const builtin_datastar_inspector = @embedFile("datastar_inspector.js");
 const live_reload_path = "/_twig/reload";
 const datastar_debug_script_tags = datastar_script_tag ++
     "\n<script type=\"module\" src=\"" ++ datastar_inspector_path ++ "\"></script>";
@@ -916,11 +917,11 @@ fn logRequest(
 fn loadDatastarInspector(io: Io, gpa: Allocator, arena: Allocator, site_path: []const u8) !?[]const u8 {
     const path = try std.fs.path.join(arena, &.{ site_path, datastar_inspector_filename });
     const source = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 * 1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return null,
+        error.FileNotFound => return builtin_datastar_inspector,
         error.Canceled, error.OutOfMemory => return err,
         else => {
-            log.warn("Could not load {s}: {t}", .{ path, err });
-            return null;
+            log.warn("Could not load {s}: {t}, using built-in inspector", .{ path, err });
+            return builtin_datastar_inspector;
         },
     };
     defer gpa.free(source);
@@ -1796,4 +1797,14 @@ test "debug access log formats IPv4 host and timestamp" {
     var time_buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("01/Jan/1970 00:00:00", formatTimestamp(&time_buf, 0));
     try std.testing.expectEqualStrings("13/Dec/2026 09:15:42", formatTimestamp(&time_buf, 1797153342));
+}
+
+test "loadDatastarInspector falls back to built-in inspector" {
+    var arena_impl: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const loaded = (try loadDatastarInspector(std.testing.io, std.testing.allocator, arena, "examples/drive")) orelse
+        return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, loaded, "twig-datastar-inspector") != null);
 }

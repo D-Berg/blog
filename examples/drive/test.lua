@@ -118,3 +118,16 @@ assert(client:post("/items/" .. folder_id .. "/trash", { form = {} }).status == 
 assert(client:post("/items/" .. folder_id .. "/delete", { form = {} }).status == 303)
 assert(client:get("/files/" .. file_id .. "/download").status == 404)
 assert(client:get("/files/" .. doc_id .. "/download").status == 404)
+
+-- 7. Cross-site / cross-origin POST requests are rejected (CSRF protection).
+local csrf_fetch = client:post("/trash/empty", {
+    headers = { ["Sec-Fetch-Site"] = "cross-site" },
+    form = {},
+})
+assert(csrf_fetch.status == 403)
+
+local csrf_origin = client:post("/trash/empty", {
+    headers = { ["Origin"] = "https://evil.example" },
+    form = {},
+})
+assert(csrf_origin.status == 403)

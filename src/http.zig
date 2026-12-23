@@ -422,6 +422,7 @@ pub fn formatCookie(gpa: Allocator, name: []const u8, value: []const u8, opts: C
         } else if (std.ascii.eqlIgnoreCase(same_site, "strict")) {
             try out.appendSlice(gpa, "; SameSite=Strict");
         } else if (std.ascii.eqlIgnoreCase(same_site, "none")) {
+            if (!opts.secure) return error.InvalidCookieOption;
             try out.appendSlice(gpa, "; SameSite=None");
         } else {
             return error.InvalidCookieOption;
@@ -484,8 +485,8 @@ pub fn pushMultipartToLua(lua: *const zlua.State, gpa: Allocator, content_type: 
 
         const sep_crlf = std.mem.indexOf(u8, part, "\r\n\r\n");
         const sep_lf = std.mem.indexOf(u8, part, "\n\n");
-        const header_block, const data = if (sep_crlf) |idx|
-            .{ part[0..idx], part[idx + 4 ..] }
+        const header_block, const data = if (sep_crlf != null and (sep_lf == null or sep_crlf.? < sep_lf.?))
+            .{ part[0..sep_crlf.?], part[sep_crlf.? + 4 ..] }
         else if (sep_lf) |idx|
             .{ part[0..idx], part[idx + 2 ..] }
         else
@@ -732,9 +733,10 @@ pub const Response = struct {
             else => return error.InvalidResponse,
         }
 
+        _ = path;
         if (status == .no_content or status == .reset_content or status == .not_modified) body = "";
         if (!has_content_type and (body.len != 0 or status == .ok)) {
-            content_type = lsx.detectContentType(path, body);
+            content_type = lsx.detectContentType("", body);
             try headers.append(arena, .{ .name = "Content-Type", .value = content_type });
         }
         return .{
@@ -866,6 +868,10 @@ test "cookie formatting and parsing" {
     try std.testing.expectError(error.InvalidCookieName, formatCookie(gpa, "bad name", "ok", .{}));
     try std.testing.expectError(error.InvalidCookieValue, formatCookie(gpa, "ok", "bad;val", .{}));
     try std.testing.expectError(error.InvalidCookieOption, formatCookie(gpa, "ok", "val", .{ .same_site = "invalid" }));
+    try std.testing.expectError(error.InvalidCookieOption, formatCookie(gpa, "ok", "val", .{ .same_site = "None", .secure = false }));
+    const ss_none = try formatCookie(gpa, "ok", "val", .{ .same_site = "None", .secure = true });
+    defer gpa.free(ss_none);
+    try std.testing.expect(std.mem.indexOf(u8, ss_none, "Secure; SameSite=None") != null);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -904,5 +910,19 @@ test "multipart form parser extracts fields and uploaded files" {
         \\assert(mp.files[1].content_type == "text/plain")
         \\assert(mp.files[1].data == "file-body\0bin")
     , "@multipart-test");
+    try lua.pcall(0, 0, 0);
+
+    // LF-delimited part headers must not be bypassed by CRLFCRLF inside binary body.
+    const lf_body =
+        "--B\n" ++
+        "Content-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\n\n" ++
+        "prefix\r\n\r\nsuffix\n" ++
+        "--B--\n";
+    try pushMultipartToLua(&lua, gpa, "multipart/form-data; boundary=B", lf_body);
+    lua.setGlobal("mp_lf");
+    try lua.loadBuffer(
+        \\assert(#mp_lf.files == 1)
+        \\assert(mp_lf.files[1].data == "prefix\r\n\r\nsuffix")
+    , "@multipart-lf-test");
     try lua.pcall(0, 0, 0);
 }

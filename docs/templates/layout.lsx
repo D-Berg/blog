@@ -53,7 +53,7 @@ local function PageFooter()
     </nav>
 end
 
-local initial_q = (props.query or ""):gsub("\\", "\\\\"):gsub("'", "\\'")
+local initial_signals = twig.json.encode({ q = props.query or "" })
 
 return <><!DOCTYPE html>
 <html lang="en">
@@ -66,7 +66,7 @@ return <><!DOCTYPE html>
     { twig.raw(twig.datastar.script()) }
     <script src="/assets/docs.js" defer></script>
 </head>
-<body data-signals={ "{q: '" .. initial_q .. "'}" }>
+<body data-signals={ initial_signals }>
     <a class="skip-link" href="#content">Skip to content</a>
 
     <header class="topbar">

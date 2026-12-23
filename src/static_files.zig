@@ -36,11 +36,9 @@ pub fn respond(
 
     var read_buf: [8192]u8 = undefined;
     var file_reader = file.reader(io, &read_buf);
-    var content_type = lsx.detectContentType(request.path, "");
-    if (std.mem.eql(u8, content_type, "application/octet-stream") and stat.size != 0) {
-        const opening = file_reader.interface.peek(@intCast(@min(stat.size, 14))) catch return .internal_server_error;
-        content_type = lsx.detectContentType(request.path, opening);
-    }
+    // Determine static MIME type strictly by file extension (never sniff unknown
+    // static files into text/html or image/svg+xml) and disable browser sniffing.
+    const content_type = lsx.detectContentType(request.path, "");
 
     const should_gzip = flate_buf != null and
         request.method != .HEAD and
@@ -62,6 +60,7 @@ pub fn respond(
                 .extra_headers = &.{
                     .{ .name = "ETag", .value = etag },
                     .{ .name = "Vary", .value = "Accept-Encoding" },
+                    .{ .name = "X-Content-Type-Options", .value = "nosniff" },
                 },
             });
             return .not_modified;
@@ -80,6 +79,7 @@ pub fn respond(
                         .{ .name = "Content-Encoding", .value = "gzip" },
                         .{ .name = "Vary", .value = "Accept-Encoding" },
                         .{ .name = "ETag", .value = etag },
+                        .{ .name = "X-Content-Type-Options", .value = "nosniff" },
                     },
                 });
                 return .ok;
@@ -91,6 +91,7 @@ pub fn respond(
                 .{ .name = "Content-Type", .value = content_type },
                 .{ .name = "Vary", .value = "Accept-Encoding" },
                 .{ .name = "ETag", .value = etag },
+                .{ .name = "X-Content-Type-Options", .value = "nosniff" },
             },
         });
         return .ok;
@@ -103,6 +104,7 @@ pub fn respond(
             .{ .name = "Content-Type", .value = content_type },
             .{ .name = "Vary", .value = "Accept-Encoding" },
             .{ .name = "ETag", .value = etag },
+            .{ .name = "X-Content-Type-Options", .value = "nosniff" },
         } },
     });
     if (body.isEliding()) {
@@ -233,5 +235,34 @@ test "static GET compresses compressible files when Accept-Encoding includes gzi
     try std.testing.expectEqual(Status.ok, status);
     try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "\r\nContent-Encoding: gzip\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "\r\nVary: Accept-Encoding\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "\r\nX-Content-Type-Options: nosniff\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "-gz\"\r\n") != null);
+}
+
+test "static files do not sniff unknown extensions into HTML and include nosniff" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload.bin", .data = "<html><script>alert(1)</script></html>" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path);
+
+    var input: Io.Reader = .fixed("GET /payload.bin HTTP/1.1\r\nHost: local\r\n\r\n");
+    var buffer: [1024]u8 = undefined;
+    var output: Io.Writer = .fixed(&buffer);
+    var server = std.http.Server.init(&input, &output);
+    var req = try server.receiveHead();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const status = try respond(io, arena.allocator(), null, path[0..path_len], "", "payload.bin", &req, .{
+        .method = .GET,
+        .path = "/payload.bin",
+        .raw_query = "",
+        .headers = &.{},
+        .content_type = "",
+        .body = "",
+    });
+    try std.testing.expectEqual(Status.ok, status);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "\r\nContent-Type: application/octet-stream\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "\r\nX-Content-Type-Options: nosniff\r\n") != null);
 }

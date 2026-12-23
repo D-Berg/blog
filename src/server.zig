@@ -59,6 +59,7 @@ const Site = struct {
     color: bool = false,
     revision: Watcher.Revision = .init(0),
     streams: StreamBudget = .{},
+    reload_streams: StreamBudget = .{},
 
     // Reload error surfaced directly in the browser in `--debug` mode.
     reload_err_mutex: Io.Mutex = .init,
@@ -244,6 +245,7 @@ pub fn listen(
 
     const n_workers = 4 * (std.Thread.getCpuCount() catch 1);
     site.streams.limit = @min(config.max_streams orelse n_workers / 4, n_workers - 1);
+    site.reload_streams.limit = @max(1, n_workers / 4);
 
     var lua_sites = try LuaPool.init(io, gpa, &site, n_workers);
     defer lua_sites.deinit();
@@ -916,6 +918,8 @@ fn logRequest(
     const timestamp = formatTimestamp(&time_buf, Io.Timestamp.now(io, .real).toSeconds());
     var dur_buf: [32]u8 = undefined;
     const dur = formatDuration(&dur_buf, elapsed_ns);
+    var target_buf: [512]u8 = undefined;
+    const safe_target = error_page.sanitizeLogText(&target_buf, target);
     const code = @backingInt(status);
 
     if (color) {
@@ -928,11 +932,11 @@ fn logRequest(
         else
             "\x1b[32m";
         log.info("{s} - - [{s}] \"{s}{t} {s} {t}\x1b[0m\" {s}{d}\x1b[0m {s}", .{
-            host, timestamp, ansi, method, target, version, ansi, code, dur,
+            host, timestamp, ansi, method, safe_target, version, ansi, code, dur,
         });
     } else {
         log.info("{s} - - [{s}] \"{t} {s} {t}\" {d} {s}", .{
-            host, timestamp, method, target, version, code, dur,
+            host, timestamp, method, safe_target, version, code, dur,
         });
     }
 }
@@ -962,6 +966,14 @@ fn dispatch(
 ) !DispatchResult {
     if (site.debug and std.mem.eql(u8, request.path, live_reload_path)) {
         if (request.method == .GET) {
+            if (!site.reload_streams.acquire()) {
+                try req.respond("Live reload stream capacity reached", .{
+                    .status = .service_unavailable,
+                    .extra_headers = &.{.{ .name = "Retry-After", .value = "1" }},
+                });
+                return .{ .status = .service_unavailable };
+            }
+            defer _ = site.reload_streams.active.fetchSub(1, .monotonic);
             try respondLiveReload(io, req, site);
             return .{ .status = .ok, .close = true };
         }
@@ -2037,6 +2049,11 @@ fn cacheTemplate(lua: *const zlua.State, ctx: *LuaContext, path: []const u8) !vo
 }
 
 fn loadTemplate(lua: *const zlua.State, ctx: *const LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
+    if (relative.len == 0 or !stdlib.isSafeRelativePath(relative)) {
+        _ = lua.pushfString("invalid LSX path '%s'", .{relative.ptr});
+        return error.RenderFailed;
+    }
+
     var arena_impl: std.heap.ArenaAllocator = .init(ctx.gpa);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
@@ -2046,7 +2063,16 @@ fn loadTemplate(lua: *const zlua.State, ctx: *const LuaContext, relative: [:0]co
         return error.RenderFailed;
     };
 
-    const source = Io.Dir.cwd().readFileAlloc(ctx.io, file_path, arena, .limited(4 * 1024 * 1024)) catch |err| {
+    const file = stdlib.openSafeSiteFile(ctx.io, ctx.site_path, relative) catch |err| {
+        if (err == error.Canceled) ctx.io.recancel();
+        _ = lua.pushfString("could not read LSX file '%s': %s", .{ relative.ptr, @errorName(err).ptr });
+        return error.RenderFailed;
+    };
+    defer file.close(ctx.io);
+
+    var read_buf: [8192]u8 = undefined;
+    var reader = file.reader(ctx.io, &read_buf);
+    const source = reader.interface.allocRemaining(arena, .limited(4 * 1024 * 1024)) catch |err| {
         if (err == error.Canceled) ctx.io.recancel();
         _ = lua.pushfString("could not read LSX file '%s': %s", .{ relative.ptr, @errorName(err).ptr });
         return error.RenderFailed;
@@ -2217,12 +2243,18 @@ test "HTTP helpers, hooks, cookies, multipart, gzip, and namespaced stdlib end-t
         \\
         \\twig.get("/stdlib", function()
         \\  local data = twig.fs.read_file("note.txt")
+        \\  local ok_trav, err_trav = pcall(twig.render, "../outside.lsx")
+        \\  assert(not ok_trav and err_trav:find("invalid LSX path", 1, true))
         \\  return json_mod({
         \\    slug = twig.url.slugify("Hello, Twig!"),
         \\    sha = twig.crypto.sha256("abc"),
         \\    iso = twig.time.iso_date(0),
         \\    data = data,
         \\  })
+        \\end)
+        \\
+        \\twig.get("/plain/:name", function(req)
+        \\  return req.params.name
         \\end)
         ,
     });
@@ -2293,6 +2325,9 @@ test "HTTP helpers, hooks, cookies, multipart, gzip, and namespaced stdlib end-t
         \\assert(sl.body:find('"slug":"hello-twig"', 1, true))
         \\assert(sl.body:find('"iso":"1970-01-01T00:00:00Z"', 1, true))
         \\assert(sl.body:find('"data":"site-file-data"', 1, true))
+        \\
+        \\local ext = client:get("/plain/hello.html")
+        \\assert(ext.status == 200 and ext.headers["content-type"] ~= "text/html" and ext.headers["content-type"] ~= "text/html; charset=utf-8")
         ,
     });
 

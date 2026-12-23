@@ -432,7 +432,7 @@ fn renderHtml(
 
     try out.append(gpa, '>');
 
-    const raw_children = raw_text or std.mem.eql(u8, name, "script") or std.mem.eql(u8, name, "style");
+    const raw_children = raw_text or std.ascii.eqlIgnoreCase(name, "script") or std.ascii.eqlIgnoreCase(name, "style");
     const child_count = try renderChildrenField(lua, state, node_idx, raw_children, depth);
 
     if (child_count > 0 or !void_tags.has(name)) {
@@ -640,6 +640,17 @@ test "Zig LSX renderer handles escaping, literal attrs, classes, custom componen
     defer std.testing.allocator.free(bad_gen);
     _ = lua.rawGetI(zlua.REGISTRYINDEX, render_ref);
     try lua.loadBuffer(bad_gen, "@bad.lsx");
+    try lua.pcall(0, 1, 0);
+    try std.testing.expectError(zlua.Error.Run, lua.pcall(1, 1, 0));
+    try std.testing.expect(std.mem.indexOf(u8, lua.toLString(-1), "script and style interpolation requires twig.raw") != null);
+    lua.pop(1);
+
+    // Mixed-case <sCRIPT> / <sTYLE> interpolation must also require twig.raw.
+    const mixed_script = "local x = 'alert(1)'; return <sCRIPT>{x}</sCRIPT>";
+    const mixed_gen = try transpile.transpileLSX(std.testing.allocator, mixed_script, "mixed.lsx");
+    defer std.testing.allocator.free(mixed_gen);
+    _ = lua.rawGetI(zlua.REGISTRYINDEX, render_ref);
+    try lua.loadBuffer(mixed_gen, "@mixed.lsx");
     try lua.pcall(0, 1, 0);
     try std.testing.expectError(zlua.Error.Run, lua.pcall(1, 1, 0));
     try std.testing.expect(std.mem.indexOf(u8, lua.toLString(-1), "script and style interpolation requires twig.raw") != null);

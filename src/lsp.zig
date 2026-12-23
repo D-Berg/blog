@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const zlua = @import("zlua");
 const lsx = @import("lsx.zig");
+const unix = @import("connections.zig").unix;
 
 const twig_types = @embedFile("twig.d.lua");
 
@@ -401,6 +402,67 @@ fn spawnLuaLs(io: Io) !std.process.Child {
     });
 }
 
+fn envDir(name: [*:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(name) orelse return null;
+    const slice = std.mem.span(raw);
+    return if (slice.len > 0) slice else null;
+}
+
+fn createPrivateTempDir(io: Io, gpa: Allocator) ?[]u8 {
+    if (!unix) return null;
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+    const path = std.fmt.allocPrintSentinel(gpa, "/tmp/twig-lsp-types-{s}", .{hex}, 0) catch return null;
+    if (std.c.mkdir(path.ptr, 0o700) != 0) {
+        gpa.free(path);
+        return null;
+    }
+    // Return non-sentinel slice with matching allocation length? Keep sentinel-free dupe so gpa.free matches.
+    defer gpa.free(path);
+    return gpa.dupe(u8, path) catch null;
+}
+
+fn resolveFallbackTypesDir(io: Io, gpa: Allocator) ?[]u8 {
+    if (envDir("XDG_CACHE_HOME")) |cache_home| {
+        return std.fs.path.join(gpa, &.{ cache_home, "twig", "lsp-types" }) catch null;
+    }
+    if (envDir("HOME")) |home| {
+        return std.fs.path.join(gpa, &.{ home, ".cache", "twig", "lsp-types" }) catch null;
+    }
+    if (envDir("XDG_RUNTIME_DIR")) |runtime_dir| {
+        return std.fs.path.join(gpa, &.{ runtime_dir, "twig", "lsp-types" }) catch null;
+    }
+    if (!unix) {
+        if (envDir("LOCALAPPDATA")) |local_app_data| {
+            return std.fs.path.join(gpa, &.{ local_app_data, "twig", "lsp-types" }) catch null;
+        }
+    }
+    return createPrivateTempDir(io, gpa);
+}
+
+fn writeTypesFileNoFollow(io: Io, dir: Io.Dir) !void {
+    if (!unix) {
+        try dir.writeFile(io, .{ .sub_path = "twig.d.lua", .data = twig_types });
+        return;
+    }
+    const flags: std.posix.O = .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .TRUNC = true,
+        .CLOEXEC = true,
+        .NOFOLLOW = true,
+    };
+    const fd = std.c.openat(dir.handle, "twig.d.lua", flags, @as(std.posix.mode_t, 0o600));
+    if (std.posix.errno(fd) != .SUCCESS) return error.WriteFailed;
+    const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer file.close(io);
+    var write_buf: [4096]u8 = undefined;
+    var writer = file.writer(io, &write_buf);
+    try writer.interface.writeAll(twig_types);
+    try writer.interface.flush();
+}
+
 fn detectWorkspaceConfig(io: Io, gpa: Allocator, shared: *Shared, params: ?std.json.ObjectMap) void {
     const p = params orelse return;
     const root_uri = getString(p, "rootUri") orelse return;
@@ -419,11 +481,24 @@ fn detectWorkspaceConfig(io: Io, gpa: Allocator, shared: *Shared, params: ?std.j
         return;
     }
 
-    // No .luarc.json in workspace: export embedded twig.d.lua so LuaLS still knows `twig.*`.
-    const types_dir = "/tmp/twig-lsp-types";
-    Io.Dir.cwd().createDirPath(io, types_dir) catch return;
-    Io.Dir.cwd().writeFile(io, .{ .sub_path = "/tmp/twig-lsp-types/twig.d.lua", .data = twig_types }) catch return;
-    shared.fallback_types_dir = gpa.dupe(u8, types_dir) catch null;
+    // No .luarc.json in workspace: export embedded twig.d.lua into a per-user
+    // cache directory (never a shared predictable /tmp path) so LuaLS knows `twig.*`.
+    const types_dir = resolveFallbackTypesDir(io, gpa) orelse return;
+    errdefer gpa.free(types_dir);
+    Io.Dir.cwd().createDirPath(io, types_dir) catch {
+        gpa.free(types_dir);
+        return;
+    };
+    var dir = Io.Dir.cwd().openDir(io, types_dir, .{ .follow_symlinks = false }) catch {
+        gpa.free(types_dir);
+        return;
+    };
+    defer dir.close(io);
+    writeTypesFileNoFollow(io, dir) catch {
+        gpa.free(types_dir);
+        return;
+    };
+    shared.fallback_types_dir = types_dir;
 }
 
 fn luaLsReaderLoop(shared: *Shared, stdout_file: Io.File) void {

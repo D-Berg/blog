@@ -1,3 +1,4 @@
+local twig = require("twig")
 local props = ...
 local view = props.view
 local icons = props.icons
@@ -5,7 +6,7 @@ local view_url = props.view_url
 local selected = props.selected
 
 local function js_str(s)
-    return "'" .. tostring(s or ""):gsub("\\", "\\\\"):gsub("'", "\\'") .. "'"
+    return twig.json.encode(tostring(s or ""))
 end
 
 local function nav_action(overrides)

@@ -14,7 +14,13 @@ pub fn respond(
     debug: bool,
     message: []const u8,
 ) !void {
-    log.err("{t} {s} failed: {s}", .{ req.head.method, path, message });
+    var safe_path_buf: [256]u8 = undefined;
+    var safe_msg_buf: [512]u8 = undefined;
+    log.err("{t} {s} failed: {s}", .{
+        req.head.method,
+        sanitizeLogText(&safe_path_buf, path),
+        sanitizeLogText(&safe_msg_buf, message),
+    });
 
     var html: Io.Writer.Allocating = .init(gpa);
     defer html.deinit();
@@ -89,6 +95,26 @@ fn writeEscaped(out: *Io.Writer, text: []const u8) Io.Writer.Error!void {
     try out.writeAll(text[start..]);
 }
 
+pub fn sanitizeLogText(buf: []u8, text: []const u8) []const u8 {
+    var out_len: usize = 0;
+    for (text) |b| {
+        if (b < 0x20 or b == 0x7f) {
+            if (out_len + 4 > buf.len) break;
+            const hex = "0123456789abcdef";
+            buf[out_len] = '\\';
+            buf[out_len + 1] = 'x';
+            buf[out_len + 2] = hex[b >> 4];
+            buf[out_len + 3] = hex[b & 0x0f];
+            out_len += 4;
+        } else {
+            if (out_len + 1 > buf.len) break;
+            buf[out_len] = b;
+            out_len += 1;
+        }
+    }
+    return buf[0..out_len];
+}
+
 const generic_page =
     \\<!doctype html>
     \\<html lang="en">
@@ -110,4 +136,10 @@ test "the development error page escapes paths and Lua errors" {
     try std.testing.expect(std.mem.indexOf(u8, page, "unexpected &lt;script&gt; &amp;\nstack traceback:") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "/_twig/reload") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "<script> &") == null);
+
+    var log_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "/ok\\x1b[31m\\x0d\\x0afake",
+        sanitizeLogText(&log_buf, "/ok\x1b[31m\r\nfake"),
+    );
 }

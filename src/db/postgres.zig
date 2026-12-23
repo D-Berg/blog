@@ -3,10 +3,21 @@ const Io = std.Io;
 const net = Io.net;
 const Allocator = std.mem.Allocator;
 const db = @import("../db.zig");
+const unix = @import("../connections.zig").unix;
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const Md5 = std.crypto.hash.Md5;
+const max_scram_iterations: u32 = 600_000;
+
+pub const SslMode = enum {
+    disable,
+    allow,
+    prefer,
+    require,
+    verify_ca,
+    verify_full,
+};
 
 pub const Dsn = struct {
     host: []const u8 = "127.0.0.1",
@@ -14,6 +25,7 @@ pub const Dsn = struct {
     user: []const u8 = "postgres",
     password: []const u8 = "",
     database: []const u8 = "postgres",
+    sslmode: SslMode = .prefer,
 };
 
 const ColumnInfo = struct {
@@ -34,6 +46,14 @@ pub const Conn = struct {
             err_msg.* = try gpa.dupe(u8, "invalid PostgreSQL connection URL");
             return error.DbError;
         };
+
+        switch (dsn.sslmode) {
+            .require, .verify_ca, .verify_full => {
+                err_msg.* = try gpa.dupe(u8, "PostgreSQL TLS/SSL is not supported; cannot satisfy requested sslmode");
+                return error.DbError;
+            },
+            .disable, .allow, .prefer => {},
+        }
 
         const stream = connectTcp(io, dsn.host, dsn.port) catch |err| {
             err_msg.* = try std.fmt.allocPrint(gpa, "could not connect to PostgreSQL at {s}:{d}: {t}", .{
@@ -125,6 +145,8 @@ pub const Conn = struct {
         try out.flush();
 
         var scram: ?ScramState = null;
+        var sasl_verified = false;
+        const allow_cleartext = dsn.sslmode == .disable or isLoopbackHost(dsn.host);
 
         while (true) {
             const msg = try readMessage(arena, in);
@@ -133,8 +155,17 @@ pub const Conn = struct {
                     if (msg.payload.len < 4) return error.ProtocolError;
                     const auth_code = std.mem.readInt(i32, msg.payload[0..4], .big);
                     switch (auth_code) {
-                        0 => {}, // AuthenticationOk
+                        0 => { // AuthenticationOk
+                            if (scram != null and !sasl_verified) return error.AuthenticationFailed;
+                        },
                         3 => { // AuthenticationCleartextPassword
+                            if (!allow_cleartext) {
+                                err_msg.* = try err_alloc.dupe(
+                                    u8,
+                                    "refusing cleartext PostgreSQL password over unencrypted non-loopback connection (pass ?sslmode=disable to override)",
+                                );
+                                return error.UnsupportedAuth;
+                            }
                             try writePasswordMessage(arena, out, dsn.password);
                         },
                         5 => { // AuthenticationMD5Password
@@ -157,6 +188,7 @@ pub const Conn = struct {
                                 .client_nonce = try arena.dupe(u8, client_nonce),
                                 .client_first_bare = bare,
                             };
+                            sasl_verified = false;
 
                             var sasl_msg: std.ArrayList(u8) = .empty;
                             try sasl_msg.appendSlice(arena, "SCRAM-SHA-256");
@@ -176,6 +208,7 @@ pub const Conn = struct {
                         12 => { // AuthenticationSASLFinal
                             const state = &(scram orelse return error.ProtocolError);
                             try state.verifyFinal(msg.payload[4..]);
+                            sasl_verified = true;
                         },
                         else => {
                             err_msg.* = try std.fmt.allocPrint(err_alloc, "unsupported PostgreSQL auth method {d}", .{auth_code});
@@ -184,7 +217,10 @@ pub const Conn = struct {
                     }
                 },
                 'S', 'K', 'N' => {}, // ParameterStatus, BackendKeyData, NoticeResponse
-                'Z' => return, // ReadyForQuery
+                'Z' => { // ReadyForQuery
+                    if (scram != null and !sasl_verified) return error.AuthenticationFailed;
+                    return;
+                },
                 'E' => {
                     err_msg.* = try formatPgError(err_alloc, msg.payload);
                     return error.DbError;
@@ -195,6 +231,10 @@ pub const Conn = struct {
     }
 
     fn execSimple(self: *Conn, arena: Allocator, sql: []const u8, err_msg: *?[]u8) !db.ExecResult {
+        if (std.mem.indexOfScalar(u8, sql, 0) != null) {
+            err_msg.* = try arena.dupe(u8, "SQL query must not contain NUL bytes");
+            return error.DbError;
+        }
         const stream = self.stream.?;
         var read_buf: [4096]u8 = undefined;
         var write_buf: [4096]u8 = undefined;
@@ -245,6 +285,14 @@ pub const Conn = struct {
         want_rows: bool,
         err_msg: *?[]u8,
     ) !ExtendedResult {
+        if (std.mem.indexOfScalar(u8, sql, 0) != null) {
+            err_msg.* = try arena.dupe(u8, "SQL query must not contain NUL bytes");
+            return error.DbError;
+        }
+        if (params.len > std.math.maxInt(i16)) {
+            err_msg.* = try arena.dupe(u8, "too many PostgreSQL query parameters");
+            return error.DbError;
+        }
         const stream = self.stream.?;
         var read_buf: [8192]u8 = undefined;
         var write_buf: [8192]u8 = undefined;
@@ -421,12 +469,24 @@ fn appendKv(arena: Allocator, list: *std.ArrayList(u8), k: []const u8, v: []cons
 }
 
 fn connectTcp(io: Io, host: []const u8, port: u16) !net.Stream {
-    if (net.IpAddress.parse(host, port)) |addr| {
-        return addr.connect(io, .{ .mode = .stream });
-    } else |_| {
+    const stream = if (net.IpAddress.parse(host, port)) |addr|
+        try addr.connect(io, .{ .mode = .stream })
+    else |_| blk: {
         const host_name = try net.HostName.init(host);
-        return host_name.connect(io, port, .{ .mode = .stream });
+        break :blk try host_name.connect(io, port, .{ .mode = .stream });
+    };
+    if (unix) {
+        const timeout: std.posix.timeval = .{ .sec = 30, .usec = 0 };
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&timeout)) catch {};
     }
+    return stream;
+}
+
+fn isLoopbackHost(host: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "127.0.0.1") or
+        std.mem.eql(u8, host, "::1");
 }
 
 pub fn parseDsn(arena: Allocator, url: []const u8) !Dsn {
@@ -437,8 +497,8 @@ pub fn parseDsn(arena: Allocator, url: []const u8) !Dsn {
     else
         return error.InvalidDsn;
 
-    // Strip query string (?sslmode=...)
-    const without_query, _ = std.mem.cutScalar(u8, rest, '?') orelse .{ rest, "" };
+    // Split optional query string (?sslmode=...)
+    const without_query, const query_str = std.mem.cutScalar(u8, rest, '?') orelse .{ rest, "" };
 
     // Split authority and /database
     const authority, const raw_db = std.mem.cutScalar(u8, without_query, '/') orelse .{ without_query, "" };
@@ -481,6 +541,39 @@ pub fn parseDsn(arena: Allocator, url: []const u8) !Dsn {
         dsn.database = try percentDecode(arena, raw_db);
     } else {
         dsn.database = dsn.user;
+    }
+
+    if (query_str.len > 0) {
+        var params = std.mem.tokenizeScalar(u8, query_str, '&');
+        while (params.next()) |pair| {
+            const raw_k, const raw_v = std.mem.cutScalar(u8, pair, '=') orelse continue;
+            const k = try percentDecode(arena, raw_k);
+            if (std.ascii.eqlIgnoreCase(k, "sslmode")) {
+                const v = try percentDecode(arena, raw_v);
+                dsn.sslmode = if (std.ascii.eqlIgnoreCase(v, "disable"))
+                    .disable
+                else if (std.ascii.eqlIgnoreCase(v, "allow"))
+                    .allow
+                else if (std.ascii.eqlIgnoreCase(v, "prefer"))
+                    .prefer
+                else if (std.ascii.eqlIgnoreCase(v, "require"))
+                    .require
+                else if (std.ascii.eqlIgnoreCase(v, "verify-ca"))
+                    .verify_ca
+                else if (std.ascii.eqlIgnoreCase(v, "verify-full"))
+                    .verify_full
+                else
+                    return error.InvalidDsn;
+            }
+        }
+    }
+
+    if (std.mem.indexOfScalar(u8, dsn.host, 0) != null or
+        std.mem.indexOfScalar(u8, dsn.user, 0) != null or
+        std.mem.indexOfScalar(u8, dsn.password, 0) != null or
+        std.mem.indexOfScalar(u8, dsn.database, 0) != null)
+    {
+        return error.InvalidDsn;
     }
 
     return dsn;
@@ -559,7 +652,8 @@ const ScramState = struct {
         const r = server_nonce orelse return error.ProtocolError;
         const s_b64 = salt_b64 orelse return error.ProtocolError;
         const iters = iterations orelse return error.ProtocolError;
-        if (!std.mem.startsWith(u8, r, self.client_nonce) or iters == 0) return error.ProtocolError;
+        if (r.len <= self.client_nonce.len or !std.mem.startsWith(u8, r, self.client_nonce) or iters == 0 or iters > max_scram_iterations)
+            return error.ProtocolError;
 
         const salt_len = std.base64.standard.Decoder.calcSizeForSlice(s_b64) catch return error.ProtocolError;
         const salt = try arena.alloc(u8, salt_len);
@@ -642,7 +736,9 @@ fn parseCommandTagChanges(payload: []const u8) usize {
 
 fn parseRowDescription(arena: Allocator, payload: []const u8) ![]ColumnInfo {
     if (payload.len < 2) return error.ProtocolError;
-    const count: usize = @intCast(std.mem.readInt(i16, payload[0..2], .big));
+    const raw_count = std.mem.readInt(i16, payload[0..2], .big);
+    if (raw_count < 0) return error.ProtocolError;
+    const count: usize = @intCast(raw_count);
     const cols = try arena.alloc(ColumnInfo, count);
     var pos: usize = 2;
     for (0..count) |i| {
@@ -660,7 +756,9 @@ fn parseRowDescription(arena: Allocator, payload: []const u8) ![]ColumnInfo {
 
 fn parseDataRow(arena: Allocator, payload: []const u8, cols: []const ColumnInfo) ![]db.Value {
     if (payload.len < 2) return error.ProtocolError;
-    const count: usize = @intCast(std.mem.readInt(i16, payload[0..2], .big));
+    const raw_count = std.mem.readInt(i16, payload[0..2], .big);
+    if (raw_count < 0) return error.ProtocolError;
+    const count: usize = @intCast(raw_count);
     const row = try arena.alloc(db.Value, count);
     var pos: usize = 2;
     for (0..count) |i| {
@@ -721,6 +819,29 @@ test "parseDsn handles full, minimal, and percent-encoded PostgreSQL URLs" {
     try std.testing.expectEqualStrings("localhost", minimal.host);
     try std.testing.expectEqual(@as(u16, 5432), minimal.port);
     try std.testing.expectEqualStrings("app", minimal.database);
+    try std.testing.expectEqual(SslMode.prefer, minimal.sslmode);
+
+    try std.testing.expectEqual(SslMode.disable, full.sslmode);
+    const req_ssl = try parseDsn(arena, "postgres://localhost/app?sslmode=require");
+    try std.testing.expectEqual(SslMode.require, req_ssl.sslmode);
+    try std.testing.expectError(error.InvalidDsn, parseDsn(arena, "postgres://localhost/app?sslmode=bogus"));
+    try std.testing.expectError(error.InvalidDsn, parseDsn(arena, "postgres://u%00ser@localhost/app"));
+
+    // Conn.open must fail closed when TLS is requested via sslmode.
+    var ssl_err: ?[]u8 = null;
+    defer if (ssl_err) |m| std.testing.allocator.free(m);
+    try std.testing.expectError(error.DbError, Conn.open(std.testing.io, std.testing.allocator, "postgres://localhost/app?sslmode=require", &ssl_err));
+    try std.testing.expect(ssl_err != null and std.mem.indexOf(u8, ssl_err.?, "TLS/SSL") != null);
+
+    // SCRAM rejects unbounded iteration counts and missing server nonce suffix.
+    var scram: ScramState = .{ .client_nonce = "abc123", .client_first_bare = "n=,r=abc123" };
+    try std.testing.expectError(error.ProtocolError, scram.step(arena, "pw", "r=abc123xyz,s=AAAA,i=999999999"));
+    try std.testing.expectError(error.ProtocolError, scram.step(arena, "pw", "r=abc123,s=AAAA,i=4096"));
+
+    // Malformed negative column counts return ProtocolError instead of panicking.
+    const neg_count = [_]u8{ 0xff, 0xff };
+    try std.testing.expectError(error.ProtocolError, parseRowDescription(arena, &neg_count));
+    try std.testing.expectError(error.ProtocolError, parseDataRow(arena, &neg_count, &.{}));
 }
 
 test "PostgreSQL wire protocol v3 handshake, extended query, and exec against mock server" {

@@ -914,7 +914,7 @@ pub const Transpiler = struct {
             self.unwindWhitespace();
             try self.out.appendSlice(self.allocator, ", children = ");
             if (has_children) {
-                const allow_tags = !(std.mem.eql(u8, tag_name, "script") or std.mem.eql(u8, tag_name, "style"));
+                const allow_tags = !(std.ascii.eqlIgnoreCase(tag_name, "script") or std.ascii.eqlIgnoreCase(tag_name, "style"));
                 try self.parseTagChildren(tag_name, allow_tags, open_start, open_span);
             } else {
                 try self.out.appendSlice(self.allocator, "{ len = 0 }");
@@ -1296,7 +1296,7 @@ pub const Transpiler = struct {
         self.unwindWhitespace();
 
         const custom = tag_name.len > 0 and tag_name[0] >= 'A' and tag_name[0] <= 'Z';
-        const is_raw_tag = std.mem.eql(u8, tag_name, "script") or std.mem.eql(u8, tag_name, "style");
+        const is_raw_tag = std.ascii.eqlIgnoreCase(tag_name, "script") or std.ascii.eqlIgnoreCase(tag_name, "style");
 
         var static_open: std.ArrayList(u8) = .empty;
         defer static_open.deinit(self.allocator);

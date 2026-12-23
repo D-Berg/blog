@@ -514,6 +514,22 @@ local function sanitize_disposition_filename(name)
     return (name:gsub('["\\\r\n]', "_"))
 end
 
+twig.before(function(request)
+    if request.method ~= "POST" then return end
+    local fetch_site = request.headers["sec-fetch-site"]
+    if fetch_site and fetch_site ~= "same-origin" and fetch_site ~= "none" then
+        return twig.text("Forbidden cross-site request", 403)
+    end
+    local origin = request.headers["origin"]
+    local host = request.headers["host"]
+    if origin and origin ~= "" then
+        local origin_host = origin:match("^https?://([^/]+)$")
+        if not host or not origin_host or origin_host:lower() ~= host:lower() then
+            return twig.text("Forbidden cross-origin request", 403)
+        end
+    end
+end)
+
 twig.static("/assets", "static")
 
 twig.get("/", function(request)
@@ -565,8 +581,17 @@ twig.post("/files/new", function(request)
     end
 
     local content = type(input.content) == "string" and input.content or ""
+    local stats = storage_stats()
+    if stats.used + #content > STORAGE_QUOTA then
+        return render_response(request, view, nil, "Not enough storage space remaining.")
+    end
+
     local mime = guess_mime(name, nil)
     local parent_id = view.view == "drive" and view.folder or nil
+    if parent_id then
+        local parent = db:one("SELECT id FROM items WHERE id = ? AND kind = 'folder' AND trashed = 0", parent_id)
+        if not parent then parent_id = nil end
+    end
 
     local res = db:exec([[
         INSERT INTO items (parent_id, name, kind, mime_type, size, content)

@@ -17,30 +17,56 @@ pub const ResolvedPath = struct {
 pub const ResolveError = error{
     NotFound,
     IndexIsDirectory,
+    InvalidPath,
 } || std.mem.Allocator.Error || std.Io.Dir.StatFileError;
 
+fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
 // Prefer explicit extensions over byte sniffing, like the Go implementation.
-// The fallback is intentionally minimal until the full HTTP server is ported.
 // Corresponds to detectContentType in ../bhp/bhp.go.
 pub fn detectContentType(filename: []const u8, opening_bytes: []const u8) []const u8 {
-    // These extensions are trusted because BHP is a site generator/server where
-    // source filenames are under developer control. This mirrors the Go comment
-    // about trusting file extensions instead of sniffing everything.
-    if (std.mem.endsWith(u8, filename, ".lsx")) return "text/lsx";
-    if (std.mem.endsWith(u8, filename, ".html")) return "text/html";
-    if (std.mem.endsWith(u8, filename, ".css")) return "text/css";
-    if (std.mem.endsWith(u8, filename, ".xml")) return "text/xml";
-    if (std.mem.endsWith(u8, filename, ".svg")) return "image/svg+xml";
-    if (std.mem.endsWith(u8, filename, ".jpg") or std.mem.endsWith(u8, filename, ".jpeg")) return "image/jpeg";
-    if (std.mem.endsWith(u8, filename, ".js")) return "text/javascript";
+    if (endsWithIgnoreCase(filename, ".lsx")) return "text/lsx";
+    if (endsWithIgnoreCase(filename, ".html") or endsWithIgnoreCase(filename, ".htm")) return "text/html; charset=utf-8";
+    if (endsWithIgnoreCase(filename, ".css")) return "text/css; charset=utf-8";
+    if (endsWithIgnoreCase(filename, ".xml")) return "text/xml; charset=utf-8";
+    if (endsWithIgnoreCase(filename, ".svg")) return "image/svg+xml";
+    if (endsWithIgnoreCase(filename, ".jpg") or endsWithIgnoreCase(filename, ".jpeg")) return "image/jpeg";
+    if (endsWithIgnoreCase(filename, ".png")) return "image/png";
+    if (endsWithIgnoreCase(filename, ".gif")) return "image/gif";
+    if (endsWithIgnoreCase(filename, ".webp")) return "image/webp";
+    if (endsWithIgnoreCase(filename, ".avif")) return "image/avif";
+    if (endsWithIgnoreCase(filename, ".ico")) return "image/x-icon";
+    if (endsWithIgnoreCase(filename, ".js") or endsWithIgnoreCase(filename, ".mjs")) return "text/javascript; charset=utf-8";
+    if (endsWithIgnoreCase(filename, ".json")) return "application/json";
+    if (endsWithIgnoreCase(filename, ".txt")) return "text/plain; charset=utf-8";
+    if (endsWithIgnoreCase(filename, ".md") or endsWithIgnoreCase(filename, ".markdown")) return "text/markdown; charset=utf-8";
+    if (endsWithIgnoreCase(filename, ".csv")) return "text/csv; charset=utf-8";
+    if (endsWithIgnoreCase(filename, ".pdf")) return "application/pdf";
+    if (endsWithIgnoreCase(filename, ".wasm")) return "application/wasm";
+    if (endsWithIgnoreCase(filename, ".woff")) return "font/woff";
+    if (endsWithIgnoreCase(filename, ".woff2")) return "font/woff2";
 
-    // Minimal content sniffing fallback. Go's http.DetectContentType is more
-    // comprehensive; this port only includes the cases useful for examples.
+    // Minimal content sniffing fallback for dynamic responses without an extension.
     if (std.mem.startsWith(u8, opening_bytes, "<!doctype html") or
         std.mem.startsWith(u8, opening_bytes, "<!DOCTYPE html") or
         std.mem.startsWith(u8, opening_bytes, "<html")) return "text/html; charset=utf-8";
     if (std.mem.startsWith(u8, opening_bytes, "<svg")) return "image/svg+xml";
     return "application/octet-stream";
+}
+
+fn isSafeSubPath(rel: []const u8) bool {
+    var parts = std.mem.tokenizeScalar(u8, rel, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or
+            std.mem.indexOfAny(u8, part, "\\\x00:") != null)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Pure string helper used by tests and callers that only want BHP's path shape,
@@ -49,6 +75,7 @@ pub fn detectContentType(filename: []const u8, opening_bytes: []const u8) []cons
 pub fn resolvePath(allocator: std.mem.Allocator, src_dir: []const u8, abs_path: []const u8) !ResolvedPath {
     // URL paths start with '/', but site source paths are relative to src_dir.
     const trimmed = trimLeadingSlashes(abs_path);
+    if (!isSafeSubPath(trimmed)) return error.InvalidPath;
     if (trimmed.len == 0) {
         // The root path serves the directory index.
         return .{ .path = try std.fs.path.join(allocator, &.{ src_dir, "index.lsx" }) };
@@ -69,6 +96,7 @@ pub fn resolvePath(allocator: std.mem.Allocator, src_dir: []const u8, abs_path: 
 // Corresponds to ResolveFile and ResolveRawFileOrDir in ../bhp/funcs.go.
 pub fn resolveFile(io: std.Io, allocator: std.mem.Allocator, src_dir: []const u8, abs_path: []const u8) ResolveError!ResolvedPath {
     const rel = trimLeadingSlashes(abs_path);
+    if (!isSafeSubPath(rel)) return error.InvalidPath;
 
     // First attempt: serve the exact path, e.g. /style.css -> site/style.css.
     var src_path = try std.fs.path.join(allocator, &.{ src_dir, rel });
@@ -89,9 +117,12 @@ pub fn resolveFile(io: std.Io, allocator: std.mem.Allocator, src_dir: []const u8
     };
 
     if (stat.kind == .directory) {
-        // Real directories should redirect to a slash-suffixed URL, preserving
-        // relative links inside that directory index.
-        const redirect_path = if (!std.mem.endsWith(u8, abs_path, "/")) try std.fmt.allocPrint(allocator, "{s}/", .{abs_path}) else null;
+        // Real directories should redirect to a slash-suffixed site-relative URL
+        // (normalized with a single leading slash so `//host` cannot open-redirect).
+        const redirect_path = if (!std.mem.endsWith(u8, abs_path, "/"))
+            try std.fmt.allocPrint(allocator, "/{s}/", .{rel})
+        else
+            null;
         errdefer if (redirect_path) |p| allocator.free(p);
 
         allocator.free(src_path);
@@ -121,10 +152,13 @@ test "content type by extension" {
     try std.testing.expectEqualStrings("text/lsx", detectContentType("index.lsx", ""));
     try std.testing.expectEqualStrings("image/svg+xml", detectContentType("github.svg", ""));
     try std.testing.expectEqualStrings("image/jpeg", detectContentType("ridgeline.jpg", ""));
+    try std.testing.expectEqualStrings("text/plain; charset=utf-8", detectContentType("notes.txt", "<html>"));
+    try std.testing.expectEqualStrings("application/json", detectContentType("data.JSON", ""));
 }
 
-test "resolve index path" {
+test "resolve index path and reject traversal" {
     const got = try resolvePath(std.testing.allocator, "site", "/");
     defer std.testing.allocator.free(got.path);
     try std.testing.expectEqualStrings("site/index.lsx", got.path);
+    try std.testing.expectError(error.InvalidPath, resolvePath(std.testing.allocator, "site", "/../secret"));
 }

@@ -5,6 +5,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const epoch = std.time.epoch;
 const zlua = @import("zlua");
+const unix = @import("connections.zig").unix;
 
 extern fn lua_next(state: *zlua.LuaState, index: c_int) c_int;
 
@@ -520,8 +521,10 @@ fn twig_constant_time_eq(s: ?*zlua.LuaState) callconv(.c) c_int {
         return 1;
     }
     var diff: u8 = 0;
-    for (a, b) |x, y| diff |= x ^ y;
-    lua.pushBoolean(diff == 0);
+    const acc: *volatile u8 = &diff;
+    for (a, b) |x, y| acc.* |= x ^ y;
+    const equal = @as(bool, @bitCast(@as(u1, @truncate((@as(u9, acc.*) -% 1) >> 8))));
+    lua.pushBoolean(equal);
     return 1;
 }
 
@@ -768,12 +771,12 @@ fn formatHttpDate(buf: *[40]u8, unix_secs: u64) []const u8 {
 // Safe Site-Relative Filesystem Helpers
 // ------------------------------------------------------------------
 
-fn isSafeRelativePath(relative: []const u8) bool {
+pub fn isSafeRelativePath(relative: []const u8) bool {
     if (std.mem.startsWith(u8, relative, "/")) return false;
     var parts = std.mem.tokenizeScalar(u8, relative, '/');
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or
-            std.mem.indexOfAny(u8, part, "\\\x00") != null)
+            std.mem.indexOfAny(u8, part, if (unix) "\\\x00" else "\\\x00:") != null)
         {
             return false;
         }
@@ -792,6 +795,10 @@ fn openSafeSiteDir(io: Io, site_path: []const u8, relative: []const u8, iterate:
             .follow_symlinks = false,
             .iterate = iterate and next == null,
         });
+        if (!unix) {
+            errdefer child.close(io);
+            if ((try child.stat(io)).kind != .directory) return error.InvalidPath;
+        }
         dir.close(io);
         dir = child;
         first = next;
@@ -799,7 +806,7 @@ fn openSafeSiteDir(io: Io, site_path: []const u8, relative: []const u8, iterate:
     return dir;
 }
 
-fn openSafeSiteFile(io: Io, site_path: []const u8, relative: []const u8) !Io.File {
+pub fn openSafeSiteFile(io: Io, site_path: []const u8, relative: []const u8) !Io.File {
     var parts = std.mem.tokenizeScalar(u8, relative, '/');
     var part = parts.next() orelse return error.InvalidPath;
     var dir = try Io.Dir.cwd().openDir(io, site_path, .{});
@@ -807,11 +814,43 @@ fn openSafeSiteFile(io: Io, site_path: []const u8, relative: []const u8) !Io.Fil
     while (true) {
         if (parts.next()) |next| {
             const child = try dir.openDir(io, part, .{ .follow_symlinks = false });
+            if (!unix) {
+                errdefer child.close(io);
+                if ((try child.stat(io)).kind != .directory) return error.InvalidPath;
+            }
             dir.close(io);
             dir = child;
             part = next;
         } else {
-            return dir.openFile(io, part, .{ .follow_symlinks = false, .allow_directory = false });
+            if (!unix) {
+                const file = try dir.openFile(io, part, .{ .follow_symlinks = false, .allow_directory = false });
+                errdefer file.close(io);
+                if ((try file.stat(io)).kind != .file) return error.InvalidPath;
+                return file;
+            }
+            if (part.len > std.fs.max_name_bytes) return error.NameTooLong;
+            var name_buf: [std.fs.max_name_bytes + 1]u8 = undefined;
+            @memcpy(name_buf[0..part.len], part);
+            name_buf[part.len] = 0;
+            const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
+            while (true) {
+                try io.checkCancel();
+                const fd = std.c.openat(dir.handle, @ptrCast(&name_buf), flags);
+                switch (std.posix.errno(fd)) {
+                    .SUCCESS => {
+                        const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+                        errdefer file.close(io);
+                        if ((try file.stat(io)).kind != .file) return error.InvalidPath;
+                        return file;
+                    },
+                    .INTR => continue,
+                    .NOENT => return error.FileNotFound,
+                    .NOTDIR => return error.NotDir,
+                    .LOOP => return error.SymLinkLoop,
+                    .ACCES, .PERM => return error.AccessDenied,
+                    else => return error.OpenFailed,
+                }
+            }
         }
     }
 }

@@ -1400,7 +1400,7 @@ end)]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "The repository includes type declarations in `types/twig.d.lua` and `types/lsx.d.lua`. Opening the repository root with LuaLS picks up `.luarc.json` automatically so `require(\"twig\")` provides completions and request/response types.",
+                        text = "The repository includes type declarations in `types/twig.d.lua`. Opening the repository root with LuaLS picks up `.luarc.json` automatically so `require(\"twig\")` provides completions and request/response types.",
                     },
                     {
                         kind = "code",

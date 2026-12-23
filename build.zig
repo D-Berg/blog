@@ -92,36 +92,6 @@ fn makeModule(
         .root_source_file = b.path("types/twig.d.lua"),
     });
 
-    const md4c_dep = b.dependency("md4c", .{});
-    const md4c_h = b.addTranslateC(.{
-        .root_source_file = b.path("include/c.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    md4c_h.addIncludePath(md4c_dep.path("src"));
-
-    const md4c_mod = b.createModule(.{
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    zalloc.infect(md4c_mod);
-
-    md4c_mod.addCSourceFiles(.{
-        .root = md4c_dep.path("src"),
-        .files = &.{
-            "md4c.c",
-            "entity.c",
-            "md4c-html.c",
-        },
-    });
-
-    const md4c_lib = b.addLibrary(.{
-        .name = "md4c",
-        .root_module = md4c_mod,
-        .linkage = .static,
-    });
-
     const sqlite3_dep = b.dependency("sqlite3", .{});
     const sqlite3_h = b.addTranslateC(.{
         .root_source_file = sqlite3_dep.path("sqlite3.h"),
@@ -153,8 +123,6 @@ fn makeModule(
     });
 
     exe_mod.linkLibrary(zalloc_dep.artifact("zalloc"));
-    exe_mod.addImport("md4c", md4c_h.createModule());
-    exe_mod.linkLibrary(md4c_lib);
     exe_mod.addImport("sqlite3", sqlite3_h.createModule());
     exe_mod.linkLibrary(sqlite3_lib);
 

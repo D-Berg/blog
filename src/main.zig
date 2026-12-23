@@ -271,4 +271,5 @@ test "all" {
     _ = @import("db.zig");
     _ = @import("lsp.zig");
     _ = @import("init.zig");
+    _ = @import("stdlib.zig");
 }

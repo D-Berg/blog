@@ -4,10 +4,6 @@
     .fingerprint = 0xf34eb21797d95cb2,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .md4c = .{
-            .url = "git+https://github.com/mity/md4c.git#481fbfbdf72daab2912380d62bb5f2187d438408",
-            .hash = "N-V-__8AAD0qEAAjVPG-X4GKEffx1I1iqI-EsJEGN_Fx24-b",
-        },
         .zalloc = .{
             .url = "git+https://github.com/D-Berg/zalloc#48df35488c0ef75454ed9c8503b891da11a23e95",
             .hash = "zalloc-0.2.0-1pVeSVU1AAD4Zyel_lFtCbbmD4ofHmFiBsSSlciEG4_9",
@@ -29,7 +25,6 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "include",
         "src",
         "types",
     },

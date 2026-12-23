@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const flate = std.compress.flate;
 const zlua = @import("zlua");
 const lsx = @import("lsx.zig");
 const router = @import("router.zig");
@@ -9,6 +10,7 @@ const json = @import("json.zig");
 const ServerRequest = std.http.Server.Request;
 const Header = std.http.Header;
 const max_body_size = 1024 * 1024;
+pub const min_gzip_size = 512;
 var request_mt_key: u8 = 0;
 
 extern fn lua_rawget(state: *zlua.LuaState, index: c_int) c_int;
@@ -19,6 +21,7 @@ extern fn lua_setmetatable(state: *zlua.LuaState, index: c_int) c_int;
 extern fn lua_next(state: *zlua.LuaState, index: c_int) c_int;
 
 pub const ActiveRequest = struct {
+    arena: Allocator,
     request: Request,
     params: router.Params,
     fields: Request.DecodedFields,
@@ -59,6 +62,27 @@ fn requestIndex(s: ?*zlua.LuaState) callconv(.c) c_int {
         pushFields(&lua, active.fields.form);
     } else if (std.mem.eql(u8, key, "headers")) {
         pushHeaders(&lua, active.request);
+    } else if (std.mem.eql(u8, key, "cookies")) {
+        pushCookies(&lua, active.arena, active.request) catch |err| {
+            lua.Lerror("failed to read request cookies: %s", .{@errorName(err).ptr});
+        };
+    } else if (std.mem.eql(u8, key, "json")) {
+        if (active.fields.json_body) |value| {
+            json.checkStack(&lua) catch lua.Lerror("out of memory", .{});
+            json.pushValue(&lua, value, 0) catch lua.Lerror("invalid JSON body", .{});
+        } else {
+            lua.pushNil();
+            return 1;
+        }
+    } else if (std.mem.eql(u8, key, "multipart")) {
+        if (isMediaType(active.request.content_type, "multipart/form-data") and active.request.body.len != 0) {
+            pushMultipartToLua(&lua, active.arena, active.request.content_type, active.request.body) catch |err| {
+                lua.Lerror("invalid multipart body: %s", .{@errorName(err).ptr});
+            };
+        } else {
+            lua.pushNil();
+            return 1;
+        }
     } else if (std.mem.eql(u8, key, "signals")) {
         if (active.fields.signals) |value| {
             json.checkStack(&lua) catch lua.Lerror("out of memory", .{});
@@ -163,18 +187,27 @@ pub const Request = struct {
     pub const DecodedFields = struct {
         query: Fields = .empty,
         form: Fields = .empty,
+        json_body: ?std.json.Value = null,
         signals: ?std.json.Value = null,
     };
 
     pub fn decodeFields(self: Request, arena: Allocator) !DecodedFields {
         const query = if (self.raw_query.len != 0) try parseFields(arena, self.raw_query) else Fields.empty;
+        const json_body: ?std.json.Value = if (self.body.len != 0 and isMediaType(self.content_type, "application/json"))
+            json.parse(arena, self.body) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidJson,
+            }
+        else
+            null;
         return .{
             .query = query,
             .form = if (self.body.len != 0 and isMediaType(self.content_type, "application/x-www-form-urlencoded"))
                 try parseFields(arena, self.body)
             else
                 Fields.empty,
-            .signals = try self.datastarSignals(arena, query),
+            .json_body = json_body,
+            .signals = try self.datastarSignals(arena, query, json_body),
         };
     }
 
@@ -212,23 +245,26 @@ pub const Request = struct {
         }
     }
 
-    fn datastarSignals(self: Request, arena: Allocator, query: Fields) !?std.json.Value {
+    fn datastarSignals(self: Request, arena: Allocator, query: Fields, json_body: ?std.json.Value) !?std.json.Value {
         const ds = self.getHeader("datastar-request") orelse return null;
         if (!std.ascii.eqlIgnoreCase(ds, "true")) return null;
 
-        const encoded = switch (self.method) {
-            .GET, .HEAD, .DELETE => query.get("datastar") orelse return .{ .object = .{} },
-            else => if (isMediaType(self.content_type, "application/json") and self.body.len != 0)
-                self.body
-            else
-                return .{ .object = .{} },
-        };
-        const result = json.parse(arena, encoded) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return error.InvalidSignals,
-        };
-        if (result != .object) return error.InvalidSignals;
-        return result;
+        switch (self.method) {
+            .GET, .HEAD, .DELETE => {
+                const encoded = query.get("datastar") orelse return .{ .object = .{} };
+                const result = json.parse(arena, encoded) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidSignals,
+                };
+                if (result != .object) return error.InvalidSignals;
+                return result;
+            },
+            else => {
+                const result = json_body orelse return .{ .object = .{} };
+                if (result != .object) return error.InvalidSignals;
+                return result;
+            },
+        }
     }
 };
 
@@ -255,6 +291,273 @@ fn pushHeaders(lua: *const zlua.State, req: Request) void {
             pushField(lua, headers, stack_lower[0..n], header.value);
         }
     }
+}
+
+fn pushCookies(lua: *const zlua.State, arena: Allocator, req: Request) !void {
+    var cookies: Fields = .empty;
+    if (req.headers_owned) {
+        for (req.headers) |header| {
+            if (!std.mem.eql(u8, header.name, "cookie")) continue;
+            try parseCookieHeaderInto(arena, &cookies, header.value);
+        }
+    } else {
+        var iter = std.http.HeaderIterator.init(req.head_buffer);
+        while (iter.next()) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, "cookie")) continue;
+            try parseCookieHeaderInto(arena, &cookies, header.value);
+        }
+    }
+    pushFields(lua, cookies);
+}
+
+fn parseCookieHeaderInto(arena: Allocator, cookies: *Fields, value: []const u8) !void {
+    var pairs = std.mem.splitScalar(u8, value, ';');
+    while (pairs.next()) |raw_pair| {
+        const pair = std.mem.trim(u8, raw_pair, " \t");
+        if (pair.len == 0) continue;
+        const raw_k, const raw_v = std.mem.cutScalar(u8, pair, '=') orelse continue;
+        const name = std.mem.trim(u8, raw_k, " \t");
+        if (name.len == 0) continue;
+        var val = std.mem.trim(u8, raw_v, " \t");
+        if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+            val = val[1 .. val.len - 1];
+        }
+        try cookies.put(arena, name, val);
+    }
+}
+
+pub fn acceptsGzip(accept_encoding: ?[]const u8) bool {
+    const hdr = accept_encoding orelse return false;
+    var items = std.mem.splitScalar(u8, hdr, ',');
+    while (items.next()) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t");
+        const name_part, const params = std.mem.cutScalar(u8, entry, ';') orelse .{ entry, "" };
+        const name = std.mem.trim(u8, name_part, " \t");
+        if (!std.ascii.eqlIgnoreCase(name, "gzip") and !std.mem.eql(u8, name, "*")) continue;
+
+        var rejected = false;
+        var param_it = std.mem.splitScalar(u8, params, ';');
+        while (param_it.next()) |param| {
+            const k, const v = std.mem.cutScalar(u8, param, '=') orelse continue;
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, k, " \t"), "q")) {
+                const q = std.fmt.parseFloat(f32, std.mem.trim(u8, v, " \t")) catch continue;
+                if (q <= 0.0) rejected = true;
+            }
+        }
+        if (!rejected) return true;
+    }
+    return false;
+}
+
+pub fn isCompressibleContentType(content_type: []const u8) bool {
+    const end = std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len;
+    const media = std.mem.trim(u8, content_type[0..end], " \t");
+    if (media.len >= 5 and std.ascii.eqlIgnoreCase(media[0..5], "text/")) return true;
+    return std.ascii.eqlIgnoreCase(media, "application/json") or
+        std.ascii.eqlIgnoreCase(media, "application/javascript") or
+        std.ascii.eqlIgnoreCase(media, "application/xml") or
+        std.ascii.eqlIgnoreCase(media, "application/wasm") or
+        std.ascii.eqlIgnoreCase(media, "image/svg+xml");
+}
+
+pub fn gzipCompress(
+    gpa: Allocator,
+    flate_buf: []u8,
+    input: []const u8,
+    opts: flate.Compress.Options,
+) ![]u8 {
+    std.debug.assert(flate_buf.len >= flate.max_window_len);
+    var out: Io.Writer.Allocating = try .initCapacity(gpa, @max(input.len / 2 + 64, 128));
+    errdefer out.deinit();
+
+    var compressor = try flate.Compress.init(&out.writer, flate_buf, .gzip, opts);
+    try compressor.writer.writeAll(input);
+    try compressor.finish();
+    return out.toOwnedSlice();
+}
+
+pub const CookieOptions = struct {
+    path: ?[]const u8 = "/",
+    domain: ?[]const u8 = null,
+    max_age: ?i64 = null,
+    http_only: bool = false,
+    secure: bool = false,
+    same_site: ?[]const u8 = null,
+};
+
+pub fn formatCookie(gpa: Allocator, name: []const u8, value: []const u8, opts: CookieOptions) ![]u8 {
+    if (!validHeaderName(name)) return error.InvalidCookieName;
+    if (!validCookieValue(value)) return error.InvalidCookieValue;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, name.len + value.len + 64);
+
+    try out.appendSlice(gpa, name);
+    try out.append(gpa, '=');
+    try out.appendSlice(gpa, value);
+
+    if (opts.path) |path| {
+        if (!validCookieAttr(path)) return error.InvalidCookieOption;
+        try out.appendSlice(gpa, "; Path=");
+        try out.appendSlice(gpa, path);
+    }
+    if (opts.domain) |domain| {
+        if (!validCookieAttr(domain)) return error.InvalidCookieOption;
+        try out.appendSlice(gpa, "; Domain=");
+        try out.appendSlice(gpa, domain);
+    }
+    if (opts.max_age) |max_age| {
+        try out.print(gpa, "; Max-Age={d}", .{max_age});
+    }
+    if (opts.http_only) {
+        try out.appendSlice(gpa, "; HttpOnly");
+    }
+    if (opts.secure) {
+        try out.appendSlice(gpa, "; Secure");
+    }
+    if (opts.same_site) |same_site| {
+        if (std.ascii.eqlIgnoreCase(same_site, "lax")) {
+            try out.appendSlice(gpa, "; SameSite=Lax");
+        } else if (std.ascii.eqlIgnoreCase(same_site, "strict")) {
+            try out.appendSlice(gpa, "; SameSite=Strict");
+        } else if (std.ascii.eqlIgnoreCase(same_site, "none")) {
+            try out.appendSlice(gpa, "; SameSite=None");
+        } else {
+            return error.InvalidCookieOption;
+        }
+    }
+
+    return out.toOwnedSlice(gpa);
+}
+
+fn validCookieValue(value: []const u8) bool {
+    for (value) |b| {
+        if (b <= 0x20 or b >= 0x7f or b == ';' or b == '\\' or b == '"' or b == ',') return false;
+    }
+    return true;
+}
+
+fn validCookieAttr(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |b| {
+        if (b < 0x20 or b >= 0x7f or b == ';') return false;
+    }
+    return true;
+}
+
+pub fn pushMultipartToLua(lua: *const zlua.State, gpa: Allocator, content_type: []const u8, body: []const u8) !void {
+    if (!isMediaType(content_type, "multipart/form-data")) return error.InvalidMultipart;
+    const boundary = extractBoundary(content_type) orelse return error.InvalidMultipart;
+
+    const delim = try std.fmt.allocPrint(gpa, "--{s}", .{boundary});
+    defer gpa.free(delim);
+
+    lua.createTable(0, 2);
+    const result = lua.getTop();
+    lua.createTable(0, 4);
+    const fields_tbl = lua.getTop();
+    lua.createTable(4, 0);
+    const files_tbl = lua.getTop();
+
+    var file_count: zlua.LuaInteger = 0;
+    var pos = std.mem.indexOf(u8, body, delim) orelse return error.InvalidMultipart;
+
+    while (pos < body.len) {
+        pos += delim.len;
+        if (pos + 2 <= body.len and std.mem.eql(u8, body[pos .. pos + 2], "--")) break;
+        if (pos + 2 <= body.len and std.mem.eql(u8, body[pos .. pos + 2], "\r\n")) {
+            pos += 2;
+        } else if (pos < body.len and body[pos] == '\n') {
+            pos += 1;
+        } else {
+            return error.InvalidMultipart;
+        }
+
+        const next_delim = std.mem.indexOfPos(u8, body, pos, delim) orelse return error.InvalidMultipart;
+        var part = body[pos..next_delim];
+        if (std.mem.endsWith(u8, part, "\r\n")) {
+            part = part[0 .. part.len - 2];
+        } else if (std.mem.endsWith(u8, part, "\n")) {
+            part = part[0 .. part.len - 1];
+        }
+
+        const sep_crlf = std.mem.indexOf(u8, part, "\r\n\r\n");
+        const sep_lf = std.mem.indexOf(u8, part, "\n\n");
+        const header_block, const data = if (sep_crlf) |idx|
+            .{ part[0..idx], part[idx + 4 ..] }
+        else if (sep_lf) |idx|
+            .{ part[0..idx], part[idx + 2 ..] }
+        else
+            return error.InvalidMultipart;
+
+        var name: ?[]const u8 = null;
+        var filename: ?[]const u8 = null;
+        var part_ct: []const u8 = "application/octet-stream";
+
+        var lines = std.mem.splitScalar(u8, header_block, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            const h_name, const h_val = std.mem.cutScalar(u8, line, ':') orelse continue;
+            const trimmed_name = std.mem.trim(u8, h_name, " \t");
+            const trimmed_val = std.mem.trim(u8, h_val, " \t");
+            if (std.ascii.eqlIgnoreCase(trimmed_name, "content-disposition")) {
+                name = extractDispositionParam(trimmed_val, "name");
+                filename = extractDispositionParam(trimmed_val, "filename");
+            } else if (std.ascii.eqlIgnoreCase(trimmed_name, "content-type")) {
+                part_ct = trimmed_val;
+            }
+        }
+
+        if (name) |field_name| {
+            if (filename) |fname| {
+                file_count += 1;
+                lua.createTable(0, 4);
+                const f_tbl = lua.getTop();
+                pushField(lua, f_tbl, "name", field_name);
+                pushField(lua, f_tbl, "filename", fname);
+                pushField(lua, f_tbl, "content_type", part_ct);
+                pushField(lua, f_tbl, "data", data);
+                lua.rawSetI(files_tbl, file_count);
+            } else {
+                pushField(lua, fields_tbl, field_name, data);
+            }
+        }
+        pos = next_delim;
+    }
+
+    lua.setField(result, "files");
+    lua.setField(result, "fields");
+}
+
+fn extractBoundary(content_type: []const u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, content_type, ';');
+    _ = parts.next();
+    while (parts.next()) |param| {
+        const k, const v = std.mem.cutScalar(u8, param, '=') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, k, " \t"), "boundary")) continue;
+        var val = std.mem.trim(u8, v, " \t");
+        if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+            val = val[1 .. val.len - 1];
+        }
+        if (val.len > 0) return val;
+    }
+    return null;
+}
+
+fn extractDispositionParam(header_val: []const u8, target: []const u8) ?[]const u8 {
+    var parts = std.mem.splitScalar(u8, header_val, ';');
+    _ = parts.next();
+    while (parts.next()) |param| {
+        const k, const v = std.mem.cutScalar(u8, param, '=') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, k, " \t"), target)) continue;
+        var val = std.mem.trim(u8, v, " \t");
+        if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+            val = val[1 .. val.len - 1];
+        }
+        return val;
+    }
+    return null;
 }
 
 const ReadBodyError = ServerRequest.ExpectContinueError || Io.Reader.LimitedAllocError;
@@ -353,6 +656,8 @@ pub const Response = struct {
     status: std.http.Status = .ok,
     body: []const u8 = "",
     headers: []const Header,
+    content_type: []const u8 = "",
+    has_content_encoding: bool = false,
 
     /// Reads the Lua response at top of stack. Note: may leave the response
     /// `body` string pinned on the Lua stack to avoid copying it into `arena`;
@@ -362,6 +667,8 @@ pub const Response = struct {
         var body: []const u8 = "";
         var headers: std.ArrayList(Header) = .empty;
         var has_content_type = false;
+        var has_content_encoding = false;
+        var content_type: []const u8 = "";
 
         switch (lua.typeOf(-1)) {
             .string, .number => body = lua.toLString(-1),
@@ -410,6 +717,10 @@ pub const Response = struct {
                         if (std.ascii.eqlIgnoreCase(name, "content-type") and headers.items.len > first) {
                             if (has_content_type or headers.items.len - first != 1) return error.InvalidResponseHeader;
                             has_content_type = true;
+                            content_type = headers.items[first].value;
+                        }
+                        if (std.ascii.eqlIgnoreCase(name, "content-encoding") and headers.items.len > first) {
+                            has_content_encoding = true;
                         }
                         lua.pop(1);
                     }
@@ -422,16 +733,51 @@ pub const Response = struct {
         }
 
         if (status == .no_content or status == .reset_content or status == .not_modified) body = "";
-        if (!has_content_type and (body.len != 0 or status == .ok))
-            try headers.append(arena, .{ .name = "Content-Type", .value = lsx.detectContentType(path, body) });
-        return .{ .status = status, .body = body, .headers = headers.items };
+        if (!has_content_type and (body.len != 0 or status == .ok)) {
+            content_type = lsx.detectContentType(path, body);
+            try headers.append(arena, .{ .name = "Content-Type", .value = content_type });
+        }
+        return .{
+            .status = status,
+            .body = body,
+            .headers = headers.items,
+            .content_type = content_type,
+            .has_content_encoding = has_content_encoding,
+        };
     }
 
-    pub fn send(self: Response, req: *ServerRequest) ServerRequest.ExpectContinueError!void {
+    pub fn send(
+        self: Response,
+        req: *ServerRequest,
+        arena: Allocator,
+        flate_buf: ?[]u8,
+        allow_gzip: bool,
+    ) !void {
         const omit_length = self.status == .no_content or self.status == .not_modified;
-        try req.respond(self.body, .{
+        var body = self.body;
+        var headers = self.headers;
+
+        if (!omit_length and allow_gzip and !self.has_content_encoding and
+            req.head.method != .HEAD and body.len >= min_gzip_size and
+            isCompressibleContentType(self.content_type))
+        {
+            if (flate_buf) |buf| {
+                if (gzipCompress(arena, buf, body, .fastest)) |compressed| {
+                    if (compressed.len < body.len) {
+                        var ext_headers = try arena.alloc(Header, self.headers.len + 2);
+                        @memcpy(ext_headers[0..self.headers.len], self.headers);
+                        ext_headers[self.headers.len] = .{ .name = "Content-Encoding", .value = "gzip" };
+                        ext_headers[self.headers.len + 1] = .{ .name = "Vary", .value = "Accept-Encoding" };
+                        body = compressed;
+                        headers = ext_headers;
+                    }
+                } else |_| {}
+            }
+        }
+
+        try req.respond(body, .{
             .status = self.status,
-            .extra_headers = self.headers,
+            .extra_headers = headers,
             .transfer_encoding = if (omit_length) .none else null,
         });
         if (omit_length) req.head.keep_alive = false;
@@ -467,4 +813,96 @@ test "query and form fields decode once and keep the last value" {
     try std.testing.expectEqualStrings("", fields.get("empty").?);
     try std.testing.expectEqualStrings("a=b", fields.get("note").?);
     try std.testing.expectError(error.InvalidEncoding, parseFields(arena.allocator(), "name=%q2"));
+}
+
+test "gzip negotiation, content-type filtering, and compression round-trip" {
+    try std.testing.expect(acceptsGzip("gzip, deflate, br"));
+    try std.testing.expect(acceptsGzip("br, gzip;q=0.5"));
+    try std.testing.expect(acceptsGzip("*"));
+    try std.testing.expect(!acceptsGzip("gzip;q=0"));
+    try std.testing.expect(!acceptsGzip("deflate, br"));
+    try std.testing.expect(!acceptsGzip(null));
+
+    try std.testing.expect(isCompressibleContentType("text/html; charset=utf-8"));
+    try std.testing.expect(isCompressibleContentType("application/json"));
+    try std.testing.expect(isCompressibleContentType("image/svg+xml"));
+    try std.testing.expect(!isCompressibleContentType("image/png"));
+    try std.testing.expect(!isCompressibleContentType("application/octet-stream"));
+
+    const gpa = std.testing.allocator;
+    const flate_buf = try gpa.alloc(u8, flate.max_window_len);
+    defer gpa.free(flate_buf);
+    const payload_chunk = "hello twig gzip! ";
+    var payload_buf: [payload_chunk.len * 64]u8 = undefined;
+    for (0..64) |i| @memcpy(payload_buf[i * payload_chunk.len ..][0..payload_chunk.len], payload_chunk);
+    const payload = payload_buf[0..];
+    const compressed = try gzipCompress(gpa, flate_buf, payload, .fastest);
+    defer gpa.free(compressed);
+    try std.testing.expect(compressed.len < payload.len);
+
+    var input: Io.Reader = .fixed(compressed);
+    var decomp_buf: [flate.max_window_len]u8 = undefined;
+    var decomp = flate.Decompress.init(&input, .gzip, &decomp_buf);
+    const restored = try decomp.reader.allocRemaining(gpa, .unlimited);
+    defer gpa.free(restored);
+    try std.testing.expectEqualStrings(payload, restored);
+}
+
+test "cookie formatting and parsing" {
+    const gpa = std.testing.allocator;
+    const formatted = try formatCookie(gpa, "session", "abc123", .{
+        .path = "/",
+        .domain = "example.com",
+        .max_age = 3600,
+        .http_only = true,
+        .secure = true,
+        .same_site = "strict",
+    });
+    defer gpa.free(formatted);
+    try std.testing.expectEqualStrings(
+        "session=abc123; Path=/; Domain=example.com; Max-Age=3600; HttpOnly; Secure; SameSite=Strict",
+        formatted,
+    );
+    try std.testing.expectError(error.InvalidCookieName, formatCookie(gpa, "bad name", "ok", .{}));
+    try std.testing.expectError(error.InvalidCookieValue, formatCookie(gpa, "ok", "bad;val", .{}));
+    try std.testing.expectError(error.InvalidCookieOption, formatCookie(gpa, "ok", "val", .{ .same_site = "invalid" }));
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var cookies: Fields = .empty;
+    try parseCookieHeaderInto(arena.allocator(), &cookies, "a=1; theme=\"dark\"; token=xyz=1");
+    try std.testing.expectEqualStrings("1", cookies.get("a").?);
+    try std.testing.expectEqualStrings("dark", cookies.get("theme").?);
+    try std.testing.expectEqualStrings("xyz=1", cookies.get("token").?);
+}
+
+test "multipart form parser extracts fields and uploaded files" {
+    const gpa = std.testing.allocator;
+    var lua: zlua.State = .{ .gpa = gpa };
+    try lua.new(0);
+    defer lua.close();
+    lua.openLibs();
+
+    const body =
+        "--BOUND\r\n" ++
+        "Content-Disposition: form-data; name=\"title\"\r\n\r\n" ++
+        "Hello\r\n" ++
+        "--BOUND\r\n" ++
+        "Content-Disposition: form-data; name=\"upload\"; filename=\"note.txt\"\r\n" ++
+        "Content-Type: text/plain\r\n\r\n" ++
+        "file-body\x00bin\r\n" ++
+        "--BOUND--\r\n";
+
+    try pushMultipartToLua(&lua, gpa, "multipart/form-data; boundary=BOUND", body);
+    lua.setGlobal("mp");
+
+    try lua.loadBuffer(
+        \\assert(mp.fields.title == "Hello")
+        \\assert(#mp.files == 1)
+        \\assert(mp.files[1].name == "upload")
+        \\assert(mp.files[1].filename == "note.txt")
+        \\assert(mp.files[1].content_type == "text/plain")
+        \\assert(mp.files[1].data == "file-body\0bin")
+    , "@multipart-test");
+    try lua.pcall(0, 0, 0);
 }

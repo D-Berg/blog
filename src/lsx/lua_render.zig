@@ -66,7 +66,7 @@ pub fn install(lua: *const zlua.State, state: *RenderState) zlua.Idx {
     lua.createTable(0, 0);
     const literal_attr_mt = lua.getTop();
 
-    lua.createTable(0, 5);
+    lua.createTable(0, 6);
     const bhp = lua.getTop();
 
     lua.createTable(0, 8);
@@ -78,6 +78,11 @@ pub fn install(lua: *const zlua.State, state: *RenderState) zlua.Idx {
     lua.pushValue(raw_html_mt);
     lua.pushCClosure(luaRaw, 1);
     lua.setField(bhp, "raw");
+
+    // bhp.escape(value)
+    lua.pushLightUserdata(state);
+    lua.pushCClosure(luaEscape, 1);
+    lua.setField(bhp, "escape");
 
     // bhp._literal_attr(value)
     lua.pushValue(literal_attr_mt);
@@ -126,6 +131,25 @@ fn luaRaw(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.rawSetI(-2, 1);
     lua.pushValue(lua.upvalueIndex(1));
     _ = lua_setmetatable(lua.inner, -2);
+    return 1;
+}
+
+fn luaEscape(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const state = lua.toUserdataT(RenderState, lua.upvalueIndex(1)) catch {
+        lua.Lerror("invalid LSX escape state", .{});
+    };
+    const input = lua.checkLString(1);
+    if (std.mem.indexOfAny(u8, input, "&<>\"'") == null) {
+        lua.pushValue(1);
+        return 1;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(state.gpa);
+    appendEscapedHtml(state.gpa, &out, input) catch {
+        lua.Lerror("out of memory while escaping HTML", .{});
+    };
+    _ = lua.pushLString(out.items);
     return 1;
 }
 

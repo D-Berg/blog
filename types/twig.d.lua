@@ -8,14 +8,39 @@
 
 ---@class Twig.RawHtml
 
+---@class Twig.MultipartFile
+---@field name string Form field name.
+---@field filename string Uploaded filename.
+---@field content_type string Part Content-Type (defaults to application/octet-stream).
+---@field data string Raw file bytes.
+
+---@class Twig.Multipart
+---@field fields table<string, string?> Non-file form fields.
+---@field files Twig.MultipartFile[] Uploaded files.
+
+---@class Twig.CookieOptions
+---@field path? string|false Cookie path (defaults to "/"; pass false to omit).
+---@field domain? string Cookie domain attribute.
+---@field max_age? integer Lifetime in seconds.
+---@field http_only? boolean Set HttpOnly flag.
+---@field secure? boolean Set Secure flag.
+---@field same_site? "Lax"|"Strict"|"None" Set SameSite policy.
+
+---@class Twig.DirEntry
+---@field name string Entry filename.
+---@field kind string File kind ("file", "directory", "sym_link", etc.).
+
 ---@class Twig.Request
 ---@field method Twig.Method The incoming HTTP method, including HEAD when it falls back to a GET handler.
 ---@field path string The URL path without the query string.
 ---@field params table<string, string?> Named route captures. Values retain URL encoding.
 ---@field query table<string, string?> Decoded query fields.
 ---@field headers table<string, string?> Request headers keyed by lowercase name.
+---@field cookies table<string, string?> Parsed Cookie header values.
 ---@field body string Raw request body, or an empty string.
 ---@field form table<string, string?> Decoded URL-encoded form fields.
+---@field json? Twig.JsonValue Decoded JSON request body when Content-Type is application/json.
+---@field multipart? Twig.Multipart Decoded multipart/form-data fields and uploaded files.
 ---@field signals? Twig.Signals Decoded Datastar signals.
 
 ---@class Twig.Response
@@ -27,6 +52,8 @@
 ---@alias Twig.Stream fun(patch: Twig.Patch)
 ---@alias Twig.Handler fun(request: Twig.Request): string|number|Twig.Response|Twig.Stream
 ---@alias Twig.ErrorHandler fun(request: Twig.Request): string|number|Twig.Response
+---@alias Twig.BeforeHook fun(request: Twig.Request): (string|number|Twig.Response|Twig.Stream)?
+---@alias Twig.AfterHook fun(request: Twig.Request, response: Twig.Response): (string|number|Twig.Response)?
 ---@alias Twig.UrlFields table<string, string|number|boolean>
 
 ---@class Twig.TestOptions
@@ -182,12 +209,152 @@ local db_module = {}
 ---@return Twig.Db
 function db_module.open(dsn) end
 
+---@class Twig.CryptoModule
+local crypto_module = {}
+
+---Compute the lowercase hex SHA-256 digest of a string.
+---@param str string
+---@return string hex
+function crypto_module.sha256(str) end
+
+---Compute the lowercase hex HMAC-SHA256 of msg using key.
+---@param key string
+---@param msg string
+---@return string hex
+function crypto_module.hmac_sha256(key, msg) end
+
+---Generate n cryptographically secure random bytes (0..65536).
+---@param n integer
+---@return string bytes
+function crypto_module.random_bytes(n) end
+
+---Generate n cryptographically secure random bytes as a lowercase hex string (0..32768).
+---@param n integer
+---@return string hex
+function crypto_module.random_hex(n) end
+
+---Generate a random RFC 4122 UUID v4 string.
+---@return string uuid_v4
+function crypto_module.uuid() end
+
+---Constant-time equality check for secrets, tokens, and HMACs.
+---@param a string
+---@param b string
+---@return boolean
+function crypto_module.constant_time_eq(a, b) end
+
+---Sign a cookie value with HMAC-SHA256 ("payload.signature").
+---@param value string
+---@param secret string
+---@return string signed
+function crypto_module.sign_cookie(value, secret) end
+
+---Verify a cookie value created by twig.crypto.sign_cookie. Returns the original value or nil.
+---@param signed string?
+---@param secret string
+---@return string? value
+function crypto_module.verify_cookie(signed, secret) end
+
+---@class Twig.UrlModule
+local url_module = {}
+
+---Percent-encode a string (RFC 3986 unreserved characters are preserved).
+---@param str string
+---@return string
+function url_module.encode(str) end
+
+---Percent-decode a URL path/component string.
+---@param str string
+---@return string
+function url_module.decode(str) end
+
+---Encode a flat Lua table into an application/x-www-form-urlencoded query string.
+---@param params Twig.UrlFields
+---@return string
+function url_module.query_encode(params) end
+
+---Decode a query string (with or without leading '?') into a Lua table.
+---@param str string
+---@return table<string, string>
+function url_module.query_decode(str) end
+
+---Convert a title or phrase into a lowercase URL slug ("Hello World!" -> "hello-world").
+---@param str string
+---@return string
+function url_module.slugify(str) end
+
+---Encode bytes/string to standard Base64.
+---@param str string
+---@return string
+function url_module.base64_encode(str) end
+
+---Decode standard Base64 to bytes/string.
+---@param str string
+---@return string
+function url_module.base64_decode(str) end
+
+---Encode bytes/string to URL-safe Base64 without padding.
+---@param str string
+---@return string
+function url_module.base64url_encode(str) end
+
+---Decode URL-safe Base64 without padding.
+---@param str string
+---@return string
+function url_module.base64url_decode(str) end
+
+---Encode bytes/string to lowercase hexadecimal.
+---@param str string
+---@return string
+function url_module.hex_encode(str) end
+
+---Decode hexadecimal string to raw bytes.
+---@param str string
+---@return string
+function url_module.hex_decode(str) end
+
+---@class Twig.TimeModule
+local time_module = {}
+
+---Return the current Unix timestamp in milliseconds.
+---@return integer unix_ms
+function time_module.now_ms() end
+
+---Format a Unix timestamp (seconds, defaults to now) as ISO-8601 UTC ("2026-12-01T08:00:00Z").
+---@param unix_sec? integer
+---@return string
+function time_module.iso_date(unix_sec) end
+
+---Format a Unix timestamp (seconds, defaults to now) as an HTTP IMF-fixdate ("Tue, 01 Dec 2026 08:00:00 GMT").
+---@param unix_sec? integer
+---@return string
+function time_module.http_date(unix_sec) end
+
+---@class Twig.FsModule
+local fs_module = {}
+
+---Safely read a site-relative file (rejects path traversal and symlinks). Returns content, or nil and an error name.
+---@param relative_path string
+---@return string? content
+---@return string? err
+function fs_module.read_file(relative_path) end
+
+---Safely list entries in a site-relative directory, sorted by name. Returns entries, or nil and an error name.
+---@param relative_path? string
+---@return Twig.DirEntry[]? entries
+---@return string? err
+function fs_module.list_dir(relative_path) end
+
 ---@class Twig
 ---@field json_null Twig.JsonNull Sentinel for a JSON null.
 ---@field json Twig.JsonModule JSON encoding, decoding, and HTTP responses.
 ---@field datastar Twig.Datastar Bundled Datastar helpers.
 ---@field log Twig.Logger Site logger (callable as info, or via .debug, .info, .warn, .error, .err).
 ---@field db Twig.DbModule Embedded SQLite3 and PostgreSQL database client.
+---@field crypto Twig.CryptoModule Hashing, HMAC, CSPRNG, UUID v4, and signed cookies.
+---@field url Twig.UrlModule URL/query encoding, slugify, Base64, and hex helpers.
+---@field time Twig.TimeModule Unix millisecond timestamps and ISO-8601 / HTTP dates.
+---@field fs Twig.FsModule Safe site-relative file reading and directory listing.
 local twig = {}
 
 ---Register a route for an HTTP method.
@@ -208,6 +375,65 @@ function twig.get(path, handler, name) end
 ---@param handler Twig.Handler
 ---@param name? string Unique route name for twig.url_for.
 function twig.post(path, handler, name) end
+
+---Register a PUT route.
+---@param path string
+---@param handler Twig.Handler
+---@param name? string Unique route name for twig.url_for.
+function twig.put(path, handler, name) end
+
+---Register a PATCH route.
+---@param path string
+---@param handler Twig.Handler
+---@param name? string Unique route name for twig.url_for.
+function twig.patch(path, handler, name) end
+
+---Register a DELETE route.
+---@param path string
+---@param handler Twig.Handler
+---@param name? string Unique route name for twig.url_for.
+function twig.delete(path, handler, name) end
+
+---Register a HEAD route.
+---@param path string
+---@param handler Twig.Handler
+---@param name? string Unique route name for twig.url_for.
+function twig.head(path, handler, name) end
+
+---Register an OPTIONS route.
+---@param path string
+---@param handler Twig.Handler
+---@param name? string Unique route name for twig.url_for.
+function twig.options(path, handler, name) end
+
+---Register a hook to run before matched route handlers. Returning a non-nil value short-circuits the handler.
+---@param hook Twig.BeforeHook
+function twig.before(hook) end
+
+---Register a hook to run after route handlers (excluding SSE streams). Mutate response or return a replacement.
+---@param hook Twig.AfterHook
+function twig.after(hook) end
+
+---Build a text/html response table. Defaults to status 200.
+---@param body string
+---@param status? integer
+---@param headers? table<string, string|string[]>
+---@return Twig.Response
+function twig.html(body, status, headers) end
+
+---Build a text/plain response table. Defaults to status 200.
+---@param body string
+---@param status? integer
+---@param headers? table<string, string|string[]>
+---@return Twig.Response
+function twig.text(body, status, headers) end
+
+---Format a Set-Cookie header value string.
+---@param name string
+---@param value string
+---@param opts? Twig.CookieOptions
+---@return string
+function twig.cookie(name, value, opts) end
 
 ---Build a site-relative URL for a named route using unencoded values.
 ---@param name string
@@ -242,5 +468,10 @@ function twig.render(path, props) end
 ---@param html string
 ---@return Twig.RawHtml
 function twig.raw(html) end
+
+---Escape HTML special characters (&, <, >, ", ').
+---@param str string
+---@return string
+function twig.escape(str) end
 
 return twig

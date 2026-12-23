@@ -1,15 +1,19 @@
 const std = @import("std");
 const Io = std.Io;
-const Request = @import("http.zig").Request;
+const http = @import("http.zig");
+const Request = http.Request;
 const lsx = @import("lsx.zig");
 const ServerRequest = std.http.Server.Request;
 const Status = std.http.Status;
 const unix = @import("connections.zig").unix;
 
+const max_static_gzip_size = 256 * 1024;
+
 // Leave error responses to the caller so the site can supply a custom page.
 pub fn respond(
     io: Io,
     arena: std.mem.Allocator,
+    flate_buf: ?[]u8,
     site: []const u8,
     directory: []const u8,
     relative: []const u8,
@@ -30,21 +34,6 @@ pub fn respond(
     const stat = try file.stat(io);
     if (stat.kind != .file) return .not_found;
 
-    var etag_buf: [160]u8 = undefined;
-    const etag = try std.fmt.bufPrint(&etag_buf, "W/\"{x}-{x}-{x}-{x}\"", .{
-        stat.inode, stat.size, stat.mtime.nanoseconds, stat.ctime.nanoseconds,
-    });
-    if (request.getHeader("if-none-match")) |inm| {
-        if (matchesEtag(inm, etag)) {
-            try req.respond("", .{
-                .status = .not_modified,
-                .transfer_encoding = .none,
-                .extra_headers = &.{.{ .name = "ETag", .value = etag }},
-            });
-            return .not_modified;
-        }
-    }
-
     var read_buf: [8192]u8 = undefined;
     var file_reader = file.reader(io, &read_buf);
     var content_type = lsx.detectContentType(request.path, "");
@@ -52,11 +41,67 @@ pub fn respond(
         const opening = file_reader.interface.peek(@intCast(@min(stat.size, 14))) catch return .internal_server_error;
         content_type = lsx.detectContentType(request.path, opening);
     }
+
+    const should_gzip = flate_buf != null and
+        request.method != .HEAD and
+        stat.size >= http.min_gzip_size and
+        stat.size <= max_static_gzip_size and
+        http.isCompressibleContentType(content_type) and
+        http.acceptsGzip(request.getHeader("accept-encoding"));
+
+    var etag_buf: [164]u8 = undefined;
+    const etag = try std.fmt.bufPrint(&etag_buf, "W/\"{x}-{x}-{x}-{x}{s}\"", .{
+        stat.inode, stat.size, stat.mtime.nanoseconds, stat.ctime.nanoseconds,
+        if (should_gzip) "-gz" else "",
+    });
+    if (request.getHeader("if-none-match")) |inm| {
+        if (matchesEtag(inm, etag)) {
+            try req.respond("", .{
+                .status = .not_modified,
+                .transfer_encoding = .none,
+                .extra_headers = &.{
+                    .{ .name = "ETag", .value = etag },
+                    .{ .name = "Vary", .value = "Accept-Encoding" },
+                },
+            });
+            return .not_modified;
+        }
+    }
+
+    if (should_gzip) {
+        const raw = try arena.alloc(u8, @intCast(stat.size));
+        file_reader.interface.readSliceAll(raw) catch return .internal_server_error;
+        if (http.gzipCompress(arena, flate_buf.?, raw, .fastest)) |compressed| {
+            if (compressed.len < raw.len) {
+                try req.respond(compressed, .{
+                    .status = .ok,
+                    .extra_headers = &.{
+                        .{ .name = "Content-Type", .value = content_type },
+                        .{ .name = "Content-Encoding", .value = "gzip" },
+                        .{ .name = "Vary", .value = "Accept-Encoding" },
+                        .{ .name = "ETag", .value = etag },
+                    },
+                });
+                return .ok;
+            }
+        } else |_| {}
+        try req.respond(raw, .{
+            .status = .ok,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = content_type },
+                .{ .name = "Vary", .value = "Accept-Encoding" },
+                .{ .name = "ETag", .value = etag },
+            },
+        });
+        return .ok;
+    }
+
     var body_buf: [4096]u8 = undefined;
     var body = try req.respondStreaming(&body_buf, .{
         .content_length = stat.size,
         .respond_options = .{ .extra_headers = &.{
             .{ .name = "Content-Type", .value = content_type },
+            .{ .name = "Vary", .value = "Accept-Encoding" },
             .{ .name = "ETag", .value = etag },
         } },
     });
@@ -140,7 +185,7 @@ test "static HEAD sends the file length and no body" {
     var req = try server.receiveHead();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const status = try respond(io, arena.allocator(), path[0..path_len], "", "style.css", &req, .{
+    const status = try respond(io, arena.allocator(), null, path[0..path_len], "", "style.css", &req, .{
         .method = .HEAD,
         .path = "/style.css",
         .raw_query = "",
@@ -151,4 +196,42 @@ test "static HEAD sends the file length and no body" {
     try std.testing.expectEqual(Status.ok, status);
     try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "\r\ncontent-length: 3\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, output.buffered(), "\r\n\r\n"));
+}
+
+test "static GET compresses compressible files when Accept-Encoding includes gzip" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const css_chunk = "body { color: #112233; margin: 0; padding: 0; }\n";
+    var css_buf: [css_chunk.len * 32]u8 = undefined;
+    for (0..32) |i| @memcpy(css_buf[i * css_chunk.len ..][0..css_chunk.len], css_chunk);
+    const css = css_buf[0..];
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.css", .data = css });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path);
+
+    const flate_buf = try gpa.alloc(u8, std.compress.flate.max_window_len);
+    defer gpa.free(flate_buf);
+
+    const raw_req = "GET /app.css HTTP/1.1\r\nHost: local\r\nAccept-Encoding: gzip\r\n\r\n";
+    var input: Io.Reader = .fixed(raw_req);
+    var buffer: [4096]u8 = undefined;
+    var output: Io.Writer = .fixed(&buffer);
+    var server = std.http.Server.init(&input, &output);
+    var req = try server.receiveHead();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const status = try respond(io, arena.allocator(), flate_buf, path[0..path_len], "", "app.css", &req, .{
+        .method = .GET,
+        .path = "/app.css",
+        .raw_query = "",
+        .headers = &.{.{ .name = "accept-encoding", .value = "gzip" }},
+        .content_type = "",
+        .body = "",
+    });
+    try std.testing.expectEqual(Status.ok, status);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "\r\nContent-Encoding: gzip\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "\r\nVary: Accept-Encoding\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.buffered(), "-gz\"\r\n") != null);
 }

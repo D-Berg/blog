@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const flate = std.compress.flate;
 const net = Io.net;
 const log = std.log.scoped(.server);
 
@@ -8,6 +9,7 @@ const zlua = @import("zlua");
 
 const http = @import("http.zig");
 const json = @import("json.zig");
+const stdlib = @import("stdlib.zig");
 const connections = @import("connections.zig");
 const db = @import("db.zig");
 const router = @import("router.zig");
@@ -16,6 +18,8 @@ const lsx = @import("lsx.zig");
 const static_files = @import("static_files.zig");
 const Watcher = @import("watch.zig");
 const error_page = @import("error_page.zig");
+
+extern fn lua_next(state: *zlua.LuaState, index: c_int) c_int;
 
 const etlua = @embedFile("etlua");
 const web_runtime = @embedFile("web.lua");
@@ -50,6 +54,7 @@ const Site = struct {
     chunk_name: [:0]const u8,
     initial_script: ?[]const u8 = null,
     debug: bool,
+    datastar_gzip: []const u8 = &.{},
     datastar_inspector: ?[]const u8 = null,
     color: bool = false,
     revision: Watcher.Revision = .init(0),
@@ -146,6 +151,12 @@ pub fn listen(
         .color = options.debug and (Io.File.stderr().isTty(io) catch false),
     };
     defer site.deinit();
+    if (gpa.alloc(u8, flate.max_window_len)) |startup_flate| {
+        defer gpa.free(startup_flate);
+        if (http.gzipCompress(arena, startup_flate, datastar_bundle, .best)) |gz| {
+            if (gz.len < datastar_bundle.len) site.datastar_gzip = gz;
+        } else |_| {}
+    } else |_| {}
     if (site.debug) site.datastar_inspector = try loadDatastarInspector(io, gpa, arena, path);
     var config: Config = .{ .addr = "127.0.0.1", .port = 8000 };
 
@@ -302,6 +313,8 @@ fn shutdownDeadline(io: Io) void {
 fn workerLoop(pool: *connections.Pool, site: *Site, lua_sites: *LuaPool) Io.Cancelable!void {
     var arena: std.heap.ArenaAllocator = .init(pool.gpa);
     defer arena.deinit();
+    const flate_buf: ?[]u8 = pool.gpa.alloc(u8, flate.max_window_len) catch null;
+    defer if (flate_buf) |buf| pool.gpa.free(buf);
     while (true) {
         const conn = pool.takeWork() catch |err| switch (err) {
             error.Closed => return,
@@ -310,7 +323,7 @@ fn workerLoop(pool: *connections.Pool, site: *Site, lua_sites: *LuaPool) Io.Canc
         var owned = true;
         defer if (owned) pool.close(conn);
         if (pool.stopping.load(.acquire)) return;
-        const keep_alive = serveConnection(pool, site, lua_sites, &arena, conn) catch |err| switch (err) {
+        const keep_alive = serveConnection(pool, site, lua_sites, &arena, flate_buf, conn) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.ReadFailed, error.WriteFailed => continue,
             else => {
@@ -333,6 +346,7 @@ fn serveConnection(
     site: *Site,
     lua_sites: *LuaPool,
     arena: *std.heap.ArenaAllocator,
+    flate_buf: ?[]u8,
     conn: *connections.Connection,
 ) !bool {
     const io = pool.io;
@@ -345,7 +359,7 @@ fn serveConnection(
             if (pool.stopping.load(.acquire)) return false;
             reader.begin(5000);
             const req = server.receiveHead() catch return false;
-            if (!try handleRequest(io, arena, site, lua_sites, conn.stream.socket.address, req, &reader))
+            if (!try handleRequest(io, arena, flate_buf, site, lua_sites, conn.stream.socket.address, req, &reader))
                 return false;
             if (!reader.prefetch()) break;
         }
@@ -378,7 +392,7 @@ fn serveConnection(
                 .head => |head| break :receive head catch return false,
             }
         };
-        if (!try handleRequest(io, arena, site, lua_sites, conn.stream.socket.address, req, null))
+        if (!try handleRequest(io, arena, flate_buf, site, lua_sites, conn.stream.socket.address, req, null))
             return false;
         idle_ms = 1000;
     }
@@ -596,7 +610,8 @@ const TestTransport = struct {
         const method = request.head.method;
         var request_arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer request_arena.deinit();
-        _ = try handleRequest(self.io, &request_arena, self.site, self.pool, .{ .ip4 = .loopback(0) }, request, null);
+        const flate_buf = try arena.alloc(u8, flate.max_window_len);
+        _ = try handleRequest(self.io, &request_arena, flate_buf, self.site, self.pool, .{ .ip4 = .loopback(0) }, request, null);
 
         var response_input: Io.Reader = .fixed(output.written());
         var response_reader: std.http.Reader = .{
@@ -693,6 +708,7 @@ const LuaSite = struct {
                 .debug = site.debug,
                 .datastar_script = if (site.datastar_inspector != null) datastar_debug_script_tags else datastar_script_tag,
                 .db_ctx = .{ .gpa = gpa, .io = io, .site_path = site.path },
+                .stdlib_ctx = .{ .gpa = gpa, .io = io, .site_path = site.path },
                 .render_state = .init(gpa),
                 .json_state = .init(gpa),
             },
@@ -735,6 +751,12 @@ const LuaSite = struct {
         lua.pushLightUserdata(&self.ctx);
         lua.pushCClosure(luaopen_twig, 1);
         lua.setField(preload, "twig");
+
+        lua.pushLightUserdata(&self.ctx.json_state);
+        lua.pushCClosure(luaopen_twig_json, 1);
+        lua.setField(preload, "twig.json");
+
+        stdlib.registerPreloads(lua, preload, &self.ctx.stdlib_ctx);
 
         try lua.loadBuffer(etlua, "@etlua.lua");
         lua.setField(preload, "etlua");
@@ -780,6 +802,7 @@ const DispatchResult = struct {
 fn handleRequest(
     io: Io,
     arena_impl: *std.heap.ArenaAllocator,
+    flate_buf: ?[]u8,
     site: *Site,
     lua_sites: *LuaPool,
     peer: net.IpAddress,
@@ -814,7 +837,7 @@ fn handleRequest(
         return false;
     };
 
-    const result = try dispatch(io, arena, site, lua_sites, &req, request);
+    const result = try dispatch(io, arena, flate_buf, site, lua_sites, &req, request);
     if (site.debug) logRequest(io, site.color, peer, method, target, version, result.status, Io.Clock.awake.now(io).nanoseconds - start_ns);
     return !result.close and req.head.keep_alive and req.server.reader.state == .ready;
 }
@@ -931,6 +954,7 @@ fn loadDatastarInspector(io: Io, gpa: Allocator, arena: Allocator, site_path: []
 fn dispatch(
     io: Io,
     arena: Allocator,
+    flate_buf: ?[]u8,
     site: *Site,
     lua_sites: *LuaPool,
     req: *std.http.Server.Request,
@@ -954,9 +978,21 @@ fn dispatch(
         null;
     if (datastar_asset) |asset| {
         if (request.method == .GET or request.method == .HEAD) {
+            if (is_datastar and site.datastar_gzip.len > 0 and http.acceptsGzip(request.getHeader("accept-encoding"))) {
+                try req.respond(site.datastar_gzip, .{
+                    .extra_headers = &.{
+                        .{ .name = "Content-Type", .value = "text/javascript; charset=utf-8" },
+                        .{ .name = "Content-Encoding", .value = "gzip" },
+                        .{ .name = "Vary", .value = "Accept-Encoding" },
+                        .{ .name = "Cache-Control", .value = "public, max-age=31536000, immutable" },
+                    },
+                });
+                return .{ .status = .ok };
+            }
             try req.respond(asset, .{
                 .extra_headers = &.{
                     .{ .name = "Content-Type", .value = "text/javascript; charset=utf-8" },
+                    .{ .name = "Vary", .value = "Accept-Encoding" },
                     .{ .name = "Cache-Control", .value = if (is_datastar) "public, max-age=31536000, immutable" else "no-store" },
                 },
             });
@@ -988,7 +1024,7 @@ fn dispatch(
             }
         }
         if (static_dir) |directory| {
-            return serveStatic(io, arena, site, lua_sites, req, request, directory, relative.?, custom_not_found, custom_failure);
+            return serveStatic(io, arena, flate_buf, site, lua_sites, req, request, directory, relative.?, custom_not_found, custom_failure);
         }
     }
 
@@ -1008,7 +1044,7 @@ fn dispatch(
     const handler = switch (match) {
         .handler => |handler| handler,
         .not_found => {
-            if (!try respondCustomError(arena, worker.active, req, request, params, null, .not_found)) {
+            if (!try respondCustomError(arena, flate_buf, worker.active, req, request, params, null, .not_found)) {
                 try req.respond(not_found, .{
                     .status = .not_found,
                     .extra_headers = &.{.{ .name = "Content-Type", .value = "text/html; charset=utf-8" }},
@@ -1035,11 +1071,11 @@ fn dispatch(
         const relative = params.get("path").?;
         lua_sites.release(io, worker);
         leased = false;
-        return serveStatic(io, arena, site, lua_sites, req, request, directory, relative, custom_not_found, custom_failure);
+        return serveStatic(io, arena, flate_buf, site, lua_sites, req, request, directory, relative, custom_not_found, custom_failure);
     }
 
     const fields = request.decodeFields(arena) catch |err| switch (err) {
-        error.InvalidEncoding, error.InvalidSignals => {
+        error.InvalidEncoding, error.InvalidSignals, error.InvalidJson => {
             try respondText(req, .bad_request, true);
             return .{ .status = .bad_request };
         },
@@ -1047,6 +1083,7 @@ fn dispatch(
     };
 
     var active_req: http.ActiveRequest = .{
+        .arena = arena,
         .request = request,
         .params = params,
         .fields = fields,
@@ -1057,14 +1094,34 @@ fn dispatch(
     const stack = lua.getTop();
     defer lua.pop(lua.getTop() - stack);
     const traceback = pushTraceback(lua, worker.active.ctx.traceback);
-    _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(handler.lua));
     http.Request.pushLuaLazy(lua);
+    const req_idx = lua.getTop();
 
-    lua.pcall(1, 1, traceback) catch {
-        try io.checkCancel();
-        try respondHandlerError(arena, worker.active, req, request, params, fields, luaErrorMessage(lua));
-        return .{ .status = .internal_server_error };
-    };
+    var short_circuited = false;
+    for (worker.active.ctx.before_hooks.items) |hook| {
+        _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(hook));
+        lua.pushValue(req_idx);
+        lua.pcall(1, 1, traceback) catch {
+            try io.checkCancel();
+            try respondHandlerError(arena, flate_buf, worker.active, req, request, params, fields, luaErrorMessage(lua));
+            return .{ .status = .internal_server_error };
+        };
+        if (lua.typeOf(-1) != .nil) {
+            short_circuited = true;
+            break;
+        }
+        lua.pop(1);
+    }
+
+    if (!short_circuited) {
+        _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(handler.lua));
+        lua.pushValue(req_idx);
+        lua.pcall(1, 1, traceback) catch {
+            try io.checkCancel();
+            try respondHandlerError(arena, flate_buf, worker.active, req, request, params, fields, luaErrorMessage(lua));
+            return .{ .status = .internal_server_error };
+        };
+    }
 
     if (lua.typeOf(-1) == .function) {
         if (request.method == .HEAD) {
@@ -1088,24 +1145,80 @@ fn dispatch(
         return .{ .status = .ok, .close = true };
     }
 
+    if (worker.active.ctx.after_hooks.items.len > 0) {
+        normalizeResponseTableForHooks(lua, .ok);
+        for (worker.active.ctx.after_hooks.items) |hook| {
+            const resp_idx = lua.getTop();
+            _ = lua.rawGetI(zlua.REGISTRYINDEX, @intCast(hook));
+            lua.pushValue(req_idx);
+            lua.pushValue(resp_idx);
+            lua.pcall(2, 1, traceback) catch {
+                try io.checkCancel();
+                try respondHandlerError(arena, flate_buf, worker.active, req, request, params, fields, luaErrorMessage(lua));
+                return .{ .status = .internal_server_error };
+            };
+            if (lua.typeOf(-1) != .nil) {
+                lua.remove(resp_idx);
+            } else {
+                lua.pop(1);
+            }
+        }
+    }
+
     var response = http.Response.fromLua(lua, arena, request.path, .ok) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             const message = try std.fmt.allocPrint(arena, "Invalid Twig handler response: {t}", .{err});
-            try respondHandlerError(arena, worker.active, req, request, params, fields, message);
+            try respondHandlerError(arena, flate_buf, worker.active, req, request, params, fields, message);
             return .{ .status = .internal_server_error };
         },
     };
     if (site.debug and request.method == .GET and request.getHeader("datastar-request") == null) {
         response.body = try injectLiveReload(arena, response);
     }
-    try response.send(req);
+    const allow_gzip = http.acceptsGzip(request.getHeader("accept-encoding"));
+    try response.send(req, arena, flate_buf, allow_gzip);
     return .{ .status = response.status };
+}
+
+fn normalizeResponseTableForHooks(lua: *const zlua.State, default_status: std.http.Status) void {
+    switch (lua.typeOf(-1)) {
+        .string, .number => {
+            lua.createTable(0, 3);
+            const tbl = lua.getTop();
+            lua.pushInteger(@backingInt(default_status));
+            lua.setField(tbl, "status");
+            lua.pushValue(tbl - 1);
+            lua.setField(tbl, "body");
+            lua.createTable(0, 2);
+            lua.setField(tbl, "headers");
+            lua.remove(tbl - 1);
+        },
+        .table => {
+            const tbl = lua.getTop();
+            if (lua.getField(tbl, "status") == .nil) {
+                lua.pop(1);
+                lua.pushInteger(@backingInt(default_status));
+                lua.setField(tbl, "status");
+            } else {
+                lua.pop(1);
+            }
+            if (lua.getField(tbl, "headers") == .nil) {
+                lua.pop(1);
+                lua.createTable(0, 2);
+                lua.setField(tbl, "headers");
+            } else {
+                lua.pop(1);
+            }
+        },
+        else => {},
+    }
 }
 
 fn serveStatic(
     io: Io,
     arena: Allocator,
+    flate_buf: ?[]u8,
     site: *Site,
     lua_sites: *LuaPool,
     req: *std.http.Server.Request,
@@ -1115,7 +1228,7 @@ fn serveStatic(
     custom_not_found: bool,
     custom_failure: bool,
 ) !DispatchResult {
-    const status = try static_files.respond(io, arena, site.path, directory, relative, req, request);
+    const status = try static_files.respond(io, arena, flate_buf, site.path, directory, relative, req, request);
     if (status == .not_found or status == .internal_server_error) {
         if (if (status == .not_found) custom_not_found else custom_failure) {
             const error_worker = try lua_sites.lease(io, site);
@@ -1123,7 +1236,7 @@ fn serveStatic(
             try error_worker.refresh(site);
             var static_params: router.Params = .empty;
             try static_params.put(arena, "path", relative);
-            if (try respondCustomError(arena, error_worker.active, req, request, static_params, null, status))
+            if (try respondCustomError(arena, flate_buf, error_worker.active, req, request, static_params, null, status))
                 return .{ .status = status };
         }
         try respondText(req, status, true);
@@ -1179,6 +1292,7 @@ fn respondLiveReload(io: Io, req: *std.http.Server.Request, site: *const Site) I
 
 fn respondHandlerError(
     arena: Allocator,
+    flate_buf: ?[]u8,
     active: *LuaSite,
     req: *std.http.Server.Request,
     request: http.Request,
@@ -1186,7 +1300,7 @@ fn respondHandlerError(
     fields: http.Request.DecodedFields,
     message: []const u8,
 ) !void {
-    if (try respondCustomError(arena, active, req, request, params, fields, .internal_server_error)) {
+    if (try respondCustomError(arena, flate_buf, active, req, request, params, fields, .internal_server_error)) {
         log.err("{t} {s} failed: {s}", .{ request.method, request.path, message });
     } else {
         try error_page.respond(req, request.path, active.ctx.gpa, active.ctx.debug, message);
@@ -1195,6 +1309,7 @@ fn respondHandlerError(
 
 fn respondCustomError(
     arena: Allocator,
+    flate_buf: ?[]u8,
     active: *LuaSite,
     req: *std.http.Server.Request,
     request: http.Request,
@@ -1209,13 +1324,14 @@ fn respondCustomError(
         else => unreachable,
     } orelse return false;
     const fields = decoded orelse request.decodeFields(arena) catch |err| switch (err) {
-        error.InvalidEncoding, error.InvalidSignals => return false,
+        error.InvalidEncoding, error.InvalidSignals, error.InvalidJson => return false,
         else => return err,
     };
 
     const lua = &active.lua;
     const prev_active = ctx.request_state.active;
     var active_req: http.ActiveRequest = .{
+        .arena = arena,
         .request = request,
         .params = params,
         .fields = fields,
@@ -1254,7 +1370,8 @@ fn respondCustomError(
             });
         }
     }
-    try response.send(req);
+    const allow_gzip = http.acceptsGzip(request.getHeader("accept-encoding"));
+    try response.send(req, arena, flate_buf, allow_gzip);
     return true;
 }
 
@@ -1393,10 +1510,13 @@ const LuaContext = struct {
     on_not_found: ?zlua.Idx = null,
     on_internal_server_error: ?zlua.Idx = null,
     db_ctx: db.Context,
+    stdlib_ctx: stdlib.StdlibCtx,
     render_state: lsx.lua_render.RenderState,
     json_state: json.JsonState,
     request_state: http.RequestState = .{},
     bhp_render_ref: zlua.Idx = 0,
+    before_hooks: std.ArrayListUnmanaged(zlua.Idx) = .empty,
+    after_hooks: std.ArrayListUnmanaged(zlua.Idx) = .empty,
     templates: std.StringHashMapUnmanaged(zlua.Idx) = .empty,
 
     fn deinit(self: *LuaContext) void {
@@ -1409,6 +1529,8 @@ const LuaContext = struct {
             }
         }
         self.templates.deinit(self.gpa);
+        self.before_hooks.deinit(self.gpa);
+        self.after_hooks.deinit(self.gpa);
         self.render_state.deinit();
         self.json_state.deinit();
     }
@@ -1439,13 +1561,33 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
         \\  return table.concat(parts, " ")
         \\end
         \\
-        \\local M = table.create(0, 9)
+        \\local M = table.create(0, 24)
         \\M.get = function(path, handler, name)
         \\  return M.route(path, "GET", handler, name)
         \\end
         \\
         \\M.post = function(path, handler, name)
         \\  return M.route(path, "POST", handler, name)
+        \\end
+        \\
+        \\M.put = function(path, handler, name)
+        \\  return M.route(path, "PUT", handler, name)
+        \\end
+        \\
+        \\M.patch = function(path, handler, name)
+        \\  return M.route(path, "PATCH", handler, name)
+        \\end
+        \\
+        \\M.delete = function(path, handler, name)
+        \\  return M.route(path, "DELETE", handler, name)
+        \\end
+        \\
+        \\M.head = function(path, handler, name)
+        \\  return M.route(path, "HEAD", handler, name)
+        \\end
+        \\
+        \\M.options = function(path, handler, name)
+        \\  return M.route(path, "OPTIONS", handler, name)
         \\end
         \\
         \\M.datastar = {
@@ -1488,6 +1630,24 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.pushCClosure(twig_error_handler, 1);
     lua.setField(twig, "error_handler");
 
+    lua.pushLightUserdata(ctx);
+    lua.pushCClosure(twig_before, 1);
+    lua.setField(twig, "before");
+
+    lua.pushLightUserdata(ctx);
+    lua.pushCClosure(twig_after, 1);
+    lua.setField(twig, "after");
+
+    lua.pushCFunction(twig_html);
+    lua.setField(twig, "html");
+
+    lua.pushCFunction(twig_text);
+    lua.setField(twig, "text");
+
+    lua.pushLightUserdata(ctx);
+    lua.pushCClosure(twig_cookie, 1);
+    lua.setField(twig, "cookie");
+
     lua.loadBuffer(web_runtime, "@twig/web.lua") catch |err| @panic(@errorName(err));
     lua.pcall(0, 1, 0) catch |err| @panic(@errorName(err));
     _ = lua.getField(-1, "redirect");
@@ -1525,9 +1685,189 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     _ = lua.getGlobal("bhp");
     _ = lua.getField(-1, "raw");
     lua.setField(twig, "raw");
+    _ = lua.getField(-1, "escape");
+    lua.setField(twig, "escape");
     lua.pop(1);
 
+    stdlib.registerOnTwig(&lua, twig, &ctx.stdlib_ctx);
+
     return 1;
+}
+
+fn luaopen_twig_json(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const state = lua.toUserdataT(json.JsonState, lua.upvalueIndex(1)) catch {
+        lua.Lerror("invalid json state", .{});
+    };
+    json.pushModule(&lua, state);
+    return 1;
+}
+
+fn twig_before(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch unreachable;
+    lua.checkType(1, .function);
+    lua.pushValue(1);
+    const ref = lua.ref(zlua.REGISTRYINDEX);
+    ctx.before_hooks.append(ctx.gpa, ref) catch {
+        lua.unref(zlua.REGISTRYINDEX, ref);
+        lua.Lerror("failed to register before hook", .{});
+    };
+    return 0;
+}
+
+fn twig_after(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch unreachable;
+    lua.checkType(1, .function);
+    lua.pushValue(1);
+    const ref = lua.ref(zlua.REGISTRYINDEX);
+    ctx.after_hooks.append(ctx.gpa, ref) catch {
+        lua.unref(zlua.REGISTRYINDEX, ref);
+        lua.Lerror("failed to register after hook", .{});
+    };
+    return 0;
+}
+
+fn pushTypedResponse(
+    lua: *const zlua.State,
+    nargs: zlua.Idx,
+    body_idx: zlua.Idx,
+    status_idx: zlua.Idx,
+    headers_idx: zlua.Idx,
+    content_type: []const u8,
+) c_int {
+    const status: zlua.LuaInteger = if (nargs >= status_idx and lua.typeOf(status_idx) != .nil)
+        lua.checkInteger(status_idx)
+    else
+        200;
+    if (status < 200 or status > 599) lua.Lerror("response status must be between 200 and 599", .{});
+
+    lua.createTable(0, 3);
+    const resp = lua.getTop();
+    lua.pushInteger(status);
+    lua.setField(resp, "status");
+    lua.pushValue(body_idx);
+    lua.setField(resp, "body");
+
+    lua.createTable(0, 2);
+    const hdrs = lua.getTop();
+    if (nargs >= headers_idx and lua.typeOf(headers_idx) != .nil) {
+        lua.checkType(headers_idx, .table);
+        lua.pushNil();
+        while (lua_next(lua.inner, headers_idx) != 0) {
+            lua.pushValue(-2);
+            lua.pushValue(-2);
+            lua.setTable(hdrs);
+            lua.pop(1);
+        }
+    }
+    _ = lua.pushLString(content_type);
+    lua.setField(hdrs, "Content-Type");
+    lua.setField(resp, "headers");
+    return 1;
+}
+
+fn twig_html(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const nargs = lua.getTop();
+    _ = lua.checkLString(1);
+    return pushTypedResponse(&lua, nargs, 1, 2, 3, "text/html; charset=utf-8");
+}
+
+fn twig_text(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const nargs = lua.getTop();
+    _ = lua.checkLString(1);
+    return pushTypedResponse(&lua, nargs, 1, 2, 3, "text/plain; charset=utf-8");
+}
+
+fn twig_cookie(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch unreachable;
+    const name = lua.checkLString(1);
+    const value = lua.checkLString(2);
+
+    var opts: http.CookieOptions = .{};
+    if (lua.getTop() >= 3 and lua.typeOf(3) != .nil) {
+        lua.checkType(3, .table);
+        switch (lua.getField(3, "path")) {
+            .nil => {},
+            .boolean => if (!lua.toBoolean(-1)) {
+                opts.path = null;
+            } else {
+                lua.pop(1);
+                lua.Lerror("cookie option 'path' must be a string or false", .{});
+            },
+            .string => opts.path = lua.toLString(-1),
+            else => {
+                lua.pop(1);
+                lua.Lerror("cookie option 'path' must be a string or false", .{});
+            },
+        }
+        lua.pop(1);
+
+        switch (lua.getField(3, "domain")) {
+            .nil => {},
+            .string => opts.domain = lua.toLString(-1),
+            else => {
+                lua.pop(1);
+                lua.Lerror("cookie option 'domain' must be a string", .{});
+            },
+        }
+        lua.pop(1);
+
+        switch (lua.getField(3, "max_age")) {
+            .nil => {},
+            .number => {
+                if (!lua.isInteger(-1)) {
+                    lua.pop(1);
+                    lua.Lerror("cookie option 'max_age' must be an integer", .{});
+                }
+                opts.max_age = lua.toInteger(-1);
+            },
+            else => {
+                lua.pop(1);
+                lua.Lerror("cookie option 'max_age' must be an integer", .{});
+            },
+        }
+        lua.pop(1);
+
+        _ = lua.getField(3, "http_only");
+        opts.http_only = lua.toBoolean(-1);
+        lua.pop(1);
+
+        _ = lua.getField(3, "secure");
+        opts.secure = lua.toBoolean(-1);
+        lua.pop(1);
+
+        switch (lua.getField(3, "same_site")) {
+            .nil => {},
+            .string => opts.same_site = lua.toLString(-1),
+            else => {
+                lua.pop(1);
+                lua.Lerror("cookie option 'same_site' must be a string", .{});
+            },
+        }
+        lua.pop(1);
+    }
+
+    twigCookie(&lua, ctx, name, value, opts) catch |err| {
+        lua.Lerror("invalid cookie: %s", .{@errorName(err).ptr});
+    };
+    return 1;
+}
+
+fn twigCookie(
+    lua: *const zlua.State,
+    ctx: *const LuaContext,
+    name: []const u8,
+    value: []const u8,
+    opts: http.CookieOptions,
+) !void {
+    const formatted = try http.formatCookie(ctx.gpa, name, value, opts);
+    defer ctx.gpa.free(formatted);
+    _ = lua.pushLString(formatted);
 }
 
 fn twig_log(s: ?*zlua.LuaState) callconv(.c) c_int {
@@ -1807,4 +2147,156 @@ test "loadDatastarInspector falls back to built-in inspector" {
     const loaded = (try loadDatastarInspector(std.testing.io, std.testing.allocator, arena, "examples/drive")) orelse
         return error.TestExpectedEqual;
     try std.testing.expect(std.mem.indexOf(u8, loaded, "twig-datastar-inspector") != null);
+}
+
+test "HTTP helpers, hooks, cookies, multipart, gzip, and namespaced stdlib end-to-end" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var site_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const site_len = try tmp.dir.realPath(io, &site_path_buf);
+    const site_dir = site_path_buf[0..site_len];
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "site-file-data" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.lua",
+        .data =
+        \\local twig = require("twig")
+        \\local crypto = require("twig.crypto")
+        \\local json_mod = require("twig.json")
+        \\
+        \\twig.before(function(req)
+        \\  if req.path == "/blocked" then
+        \\    return twig.text("denied", 403, { ["X-Blocked"] = "yes" })
+        \\  end
+        \\end)
+        \\
+        \\twig.after(function(req, resp)
+        \\  resp.headers["X-After"] = req.method
+        \\end)
+        \\
+        \\twig.get("/blocked", function() return "unreachable" end)
+        \\
+        \\twig.put("/items/:id", function(req)
+        \\  return twig.json({
+        \\    id = req.params.id,
+        \\    name = req.json and req.json.name or nil,
+        \\    cookie = req.cookies.sid,
+        \\    url = twig.url_for("item_put", { id = req.params.id }),
+        \\  })
+        \\end, "item_put")
+        \\
+        \\twig.patch("/patch", function() return twig.text("patched", 200) end)
+        \\twig.delete("/del", function() return { status = 204 } end)
+        \\twig.options("/opt", function() return twig.text("ok", 200) end)
+        \\
+        \\twig.get("/html", function()
+        \\  local set_cookie = twig.cookie("sid", crypto.sign_cookie("u1", "sec"), {
+        \\    http_only = true,
+        \\    same_site = "Lax",
+        \\  })
+        \\  return twig.html("<p>" .. twig.escape("<script>") .. "</p>", 201, {
+        \\    ["Set-Cookie"] = set_cookie,
+        \\  })
+        \\end)
+        \\
+        \\twig.post("/upload", function(req)
+        \\  local mp = req.multipart
+        \\  return twig.json({
+        \\    title = mp.fields.title,
+        \\    filename = mp.files[1].filename,
+        \\    size = #mp.files[1].data,
+        \\  })
+        \\end)
+        \\
+        \\twig.get("/big", function()
+        \\  return twig.text(string.rep("twig-gzip-compressible-", 60))
+        \\end)
+        \\
+        \\twig.get("/stdlib", function()
+        \\  local data = twig.fs.read_file("note.txt")
+        \\  return json_mod({
+        \\    slug = twig.url.slugify("Hello, Twig!"),
+        \\    sha = twig.crypto.sha256("abc"),
+        \\    iso = twig.time.iso_date(0),
+        \\    data = data,
+        \\  })
+        \\end)
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "test.lua",
+        .data =
+        \\local client = ...
+        \\local blocked = client:get("/blocked")
+        \\assert(blocked.status == 403 and blocked.body == "denied")
+        \\assert(blocked.headers["x-blocked"] == "yes" and blocked.headers["x-after"] == "GET")
+        \\
+        \\local put_res = client:request("PUT", "/items/42", {
+        \\  headers = {
+        \\    ["Content-Type"] = "application/json",
+        \\    ["Cookie"] = "sid=tok99",
+        \\  },
+        \\  body = '{"name":"widget"}',
+        \\})
+        \\assert(put_res.status == 200 and put_res.headers["x-after"] == "PUT")
+        \\assert(put_res.body:find('"id":"42"', 1, true))
+        \\assert(put_res.body:find('"name":"widget"', 1, true))
+        \\assert(put_res.body:find('"cookie":"tok99"', 1, true))
+        \\assert(put_res.body:find('"url":"/items/42"', 1, true))
+        \\
+        \\local bad_json = client:request("PUT", "/items/42", {
+        \\  headers = { ["Content-Type"] = "application/json" },
+        \\  body = "{bad",
+        \\})
+        \\assert(bad_json.status == 400)
+        \\
+        \\assert(client:request("PATCH", "/patch").body == "patched")
+        \\assert(client:request("DELETE", "/del").status == 204)
+        \\assert(client:request("OPTIONS", "/opt").status == 200)
+        \\
+        \\local html = client:get("/html")
+        \\assert(html.status == 201 and html.body == "<p>&lt;script&gt;</p>")
+        \\assert(html.headers["content-type"] == "text/html; charset=utf-8")
+        \\assert(html.headers["set-cookie"]:find("sid=", 1, true) and html.headers["set-cookie"]:find("HttpOnly", 1, true))
+        \\
+        \\local mp_body = table.concat({
+        \\  "--XYZ",
+        \\  'Content-Disposition: form-data; name="title"',
+        \\  "",
+        \\  "Doc",
+        \\  "--XYZ",
+        \\  'Content-Disposition: form-data; name="file"; filename="a.txt"',
+        \\  "Content-Type: text/plain",
+        \\  "",
+        \\  "hello",
+        \\  "--XYZ--",
+        \\  "",
+        \\}, "\r\n")
+        \\local up = client:post("/upload", {
+        \\  headers = { ["Content-Type"] = "multipart/form-data; boundary=XYZ" },
+        \\  body = mp_body,
+        \\})
+        \\assert(up.status == 200 and up.body:find('"title":"Doc"', 1, true) and up.body:find('"filename":"a.txt"', 1, true) and up.body:find('"size":5', 1, true))
+        \\
+        \\local gz = client:get("/big", { headers = { ["Accept-Encoding"] = "gzip" } })
+        \\assert(gz.status == 200 and gz.headers["content-encoding"] == "gzip" and gz.headers["vary"] == "Accept-Encoding")
+        \\assert(#gz.body < 200)
+        \\
+        \\local plain = client:get("/big")
+        \\assert(plain.status == 200 and plain.headers["content-encoding"] == nil and #plain.body == 60 * #"twig-gzip-compressible-")
+        \\
+        \\local sl = client:get("/stdlib")
+        \\assert(sl.status == 200)
+        \\assert(sl.body:find('"slug":"hello-twig"', 1, true))
+        \\assert(sl.body:find('"iso":"1970-01-01T00:00:00Z"', 1, true))
+        \\assert(sl.body:find('"data":"site-file-data"', 1, true))
+        ,
+    });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try runTests(io, gpa, arena.allocator(), site_dir);
 }

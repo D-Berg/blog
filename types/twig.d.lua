@@ -464,6 +464,11 @@ function twig.static(prefix, directory) end
 ---@return string html
 function twig.render(path, props) end
 
+---Load a site-relative LSX file as a reusable custom component function (`<MyComp />`).
+---@param path string
+---@return fun(props?: table, children?: any): any component
+function twig.component(path) end
+
 ---Mark trusted HTML for insertion as an LSX child.
 ---@param html string
 ---@return Twig.RawHtml

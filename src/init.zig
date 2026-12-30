@@ -1,8 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-
-const twig_types = @embedFile("twig.d.lua");
+const lsp = @import("lsp.zig");
 
 const starter_main_lua =
     \\local twig = require("twig")
@@ -67,14 +66,6 @@ const starter_style_css =
     \\
 ;
 
-const starter_luarc =
-    \\{
-    \\  "runtime.version": "Lua 5.5",
-    \\  "workspace.library": ["./types"]
-    \\}
-    \\
-;
-
 const FileSpec = struct {
     sub_path: []const u8,
     content: []const u8,
@@ -85,8 +76,6 @@ const starter_files = [_]FileSpec{
     .{ .sub_path = "config.lua", .content = starter_config_lua },
     .{ .sub_path = "templates/index.lsx", .content = starter_index_lsx },
     .{ .sub_path = "static/style.css", .content = starter_style_css },
-    .{ .sub_path = ".luarc.json", .content = starter_luarc },
-    .{ .sub_path = "types/twig.d.lua", .content = twig_types },
 };
 
 pub fn run(io: Io, gpa: Allocator, target_dir: []const u8) !void {
@@ -95,6 +84,10 @@ pub fn run(io: Io, gpa: Allocator, target_dir: []const u8) !void {
     const out = &stdout_writer.interface;
 
     try initSite(io, gpa, target_dir, out);
+    if (lsp.syncCachedTypes(io, gpa)) |types_dir| {
+        defer gpa.free(types_dir);
+        try out.print("  types  {s}\n", .{types_dir});
+    }
     try out.print("\nReady! Run:\n  twig --debug {s}\n", .{target_dir});
     try out.flush();
 }
@@ -110,7 +103,7 @@ pub fn initSite(io: Io, gpa: Allocator, target_dir: []const u8, out: ?*Io.Writer
     var dir = try Io.Dir.cwd().openDir(io, target_dir, .{});
     defer dir.close(io);
 
-    inline for (.{ "templates", "static", "types" }) |sub| {
+    inline for (.{ "templates", "static" }) |sub| {
         dir.createDirPath(io, sub) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,

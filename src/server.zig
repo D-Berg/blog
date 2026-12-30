@@ -781,7 +781,15 @@ const LuaSite = struct {
 
         try lua.loadBuffer(etlua, "@etlua.lua");
         lua.setField(preload, "etlua");
-        lua.pop(2);
+        lua.pop(1); // pop preload, leaving package on stack
+
+        if (lua.getField(-1, "searchers") == .table) {
+            const len: zlua.LuaInteger = @intCast(lua.rawLen(-1));
+            lua.pushLightUserdata(&self.ctx);
+            lua.pushCClosure(lsxModuleSearcher, 1);
+            lua.rawSetI(-2, len + 1);
+        }
+        lua.pop(2); // pop searchers + package
 
         try registerDefaultStatic(io, gpa, site.path, &self.router);
 
@@ -1760,6 +1768,10 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
     lua.setField(twig, "render");
 
     lua.pushLightUserdata(ctx);
+    lua.pushCClosure(twig_component, 1);
+    lua.setField(twig, "component");
+
+    lua.pushLightUserdata(ctx);
     lua.pushCClosure(twig_static, 1);
     lua.setField(twig, "static");
 
@@ -2201,14 +2213,80 @@ fn twig_render_lsx(s: ?*zlua.LuaState) callconv(.c) c_int {
     return 1;
 }
 
-fn renderLsx(lua: *const zlua.State, ctx: *LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
-    const traceback = pushTraceback(lua, ctx.traceback);
+fn twig_component(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch {
+        lua.Lerror("invalid LSX component context", .{});
+    };
+    const relative = lua.checkString(1);
+    getOrLoadTemplate(&lua, ctx, relative) catch lua.@"error"();
+    return 1;
+}
+
+fn lsxModuleSearcher(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch {
+        lua.Lerror("invalid LSX module context", .{});
+    };
+    const modname = lua.checkLString(1);
+    const base = if (std.mem.endsWith(u8, modname, ".lsx"))
+        modname[0 .. modname.len - ".lsx".len]
+    else
+        modname;
+
+    var rel_buf: [512]u8 = undefined;
+    if (base.len == 0 or base.len + ".lsx".len >= rel_buf.len) {
+        _ = lua.pushString("\n\tno lsx file (invalid module name)");
+        return 1;
+    }
+    for (base, 0..) |b, i| {
+        rel_buf[i] = if (b == '.') '/' else b;
+    }
+    @memcpy(rel_buf[base.len .. base.len + ".lsx".len], ".lsx");
+    const rel_len = base.len + ".lsx".len;
+    rel_buf[rel_len] = 0;
+    const relative: [:0]const u8 = rel_buf[0..rel_len :0];
+
+    if (!stdlib.isSafeRelativePath(relative)) {
+        _ = lua.pushfString("\n\tno lsx file '%s'", .{relative.ptr});
+        return 1;
+    }
+
+    const file = stdlib.openSafeSiteFile(ctx.io, ctx.site_path, relative) catch |err| {
+        if (err == error.Canceled) ctx.io.recancel();
+        _ = lua.pushfString("\n\tno lsx file '%s'", .{relative.ptr});
+        return 1;
+    };
+    file.close(ctx.io);
+
+    lua.pushLightUserdata(ctx);
+    lua.pushCClosure(lsxModuleLoader, 1);
+    _ = lua.pushLString(relative);
+    return 2;
+}
+
+fn lsxModuleLoader(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch {
+        lua.Lerror("invalid LSX component context", .{});
+    };
+    const relative = lua.checkString(2);
+    getOrLoadTemplate(&lua, ctx, relative) catch lua.@"error"();
+    return 1;
+}
+
+fn getOrLoadTemplate(lua: *const zlua.State, ctx: *LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
     if (ctx.templates.get(relative)) |func_ref| {
         _ = lua.rawGetI(zlua.REGISTRYINDEX, func_ref);
     } else {
         try loadTemplate(lua, ctx, relative);
         if (ctx.templates.count() < 256) cacheTemplate(lua, ctx, relative) catch {};
     }
+}
+
+fn renderLsx(lua: *const zlua.State, ctx: *LuaContext, relative: [:0]const u8) error{RenderFailed}!void {
+    const traceback = pushTraceback(lua, ctx.traceback);
+    try getOrLoadTemplate(lua, ctx, relative);
     lua.pushValue(2);
     lua.pcall(1, 1, traceback) catch return error.RenderFailed;
     const node = lua.getTop();
@@ -2583,6 +2661,69 @@ test "static directory files and nested paths are routed automatically" {
         \\-- Missing nested path returns 404 on GET and POST (not 405).
         \\assert(client:get("/images/missing.jpg").status == 404)
         \\assert(client:request("POST", "/images/missing.jpg").status == 404)
+        ,
+    });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try runTests(io, gpa, arena.allocator(), site_dir);
+}
+
+test "LSX components can be imported via require or twig.component and used as custom tags" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var site_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const site_len = try tmp.dir.realPath(io, &site_path_buf);
+    const site_dir = site_path_buf[0..site_len];
+
+    try tmp.dir.createDirPath(io, "templates");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/Fonts.lsx",
+        .data =
+        \\return <link rel="stylesheet" href="/styles/fonts.css">
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/Card.lsx",
+        .data =
+        \\local props, children = ...
+        \\return <section class="card"><h2>{props.title}</h2>{children}</section>
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/page.lsx",
+        .data =
+        \\local twig = require("twig")
+        \\local Fonts = require("templates.Fonts")
+        \\local Card = twig.component("templates/Card.lsx")
+        \\
+        \\return <><!DOCTYPE html>
+        \\<html>
+        \\<head><Fonts /></head>
+        \\<body><Card title="Chess"><p>Learn</p></Card></body>
+        \\</html></>
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.lua",
+        .data =
+        \\local twig = require("twig")
+        \\twig.get("/", function()
+        \\  return twig.render("templates/page.lsx")
+        \\end)
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "test.lua",
+        .data =
+        \\local client = ...
+        \\local res = client:get("/")
+        \\assert(res.status == 200)
+        \\assert(res.body:find('<head><link rel="stylesheet" href="/styles/fonts.css"></head>', 1, true))
+        \\assert(res.body:find('<section class="card"><h2>Chess</h2><p>Learn</p></section>', 1, true))
         ,
     });
 

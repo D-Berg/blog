@@ -91,6 +91,21 @@ fn makeModule(
     exe_mod.addAnonymousImport("twig.d.lua", .{
         .root_source_file = b.path("types/twig.d.lua"),
     });
+    exe_mod.addAnonymousImport("twig/json.d.lua", .{
+        .root_source_file = b.path("types/twig/json.d.lua"),
+    });
+    exe_mod.addAnonymousImport("twig/url.d.lua", .{
+        .root_source_file = b.path("types/twig/url.d.lua"),
+    });
+    exe_mod.addAnonymousImport("twig/crypto.d.lua", .{
+        .root_source_file = b.path("types/twig/crypto.d.lua"),
+    });
+    exe_mod.addAnonymousImport("twig/time.d.lua", .{
+        .root_source_file = b.path("types/twig/time.d.lua"),
+    });
+    exe_mod.addAnonymousImport("twig/fs.d.lua", .{
+        .root_source_file = b.path("types/twig/fs.d.lua"),
+    });
 
     const sqlite3_dep = b.dependency("sqlite3", .{});
     const sqlite3_h = b.addTranslateC(.{

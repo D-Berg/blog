@@ -5,7 +5,19 @@ const zlua = @import("zlua");
 const lsx = @import("lsx.zig");
 const unix = @import("connections.zig").unix;
 
-const twig_types = @embedFile("twig.d.lua");
+const EmbeddedTypeFile = struct {
+    sub_path: []const u8,
+    content: []const u8,
+};
+
+const embedded_type_files = [_]EmbeddedTypeFile{
+    .{ .sub_path = "twig.d.lua", .content = @embedFile("twig.d.lua") },
+    .{ .sub_path = "twig/json.d.lua", .content = @embedFile("twig/json.d.lua") },
+    .{ .sub_path = "twig/url.d.lua", .content = @embedFile("twig/url.d.lua") },
+    .{ .sub_path = "twig/crypto.d.lua", .content = @embedFile("twig/crypto.d.lua") },
+    .{ .sub_path = "twig/time.d.lua", .content = @embedFile("twig/time.d.lua") },
+    .{ .sub_path = "twig/fs.d.lua", .content = @embedFile("twig/fs.d.lua") },
+};
 
 const CompletionItem = struct {
     label: []const u8,
@@ -17,6 +29,7 @@ const CompletionItem = struct {
 const twig_root_items = [_]CompletionItem{
     .{ .label = "raw", .kind = 3, .detail = "twig.raw(html: string): Twig.RawHtml", .doc = "Wrap trusted HTML so LSX renders it without escaping." },
     .{ .label = "render", .kind = 3, .detail = "twig.render(path: string, props?: table): string", .doc = "Compile and render a site-relative `.lsx` template to an HTML string." },
+    .{ .label = "component", .kind = 3, .detail = "twig.component(path: string): fun(props?, children?): any", .doc = "Load a site-relative `.lsx` file as a reusable custom component (`<MyComp />`)." },
     .{ .label = "datastar", .kind = 9, .detail = "Twig.Datastar", .doc = "Bundled Datastar helpers (`script`, `signals`, `stream`)." },
     .{ .label = "db", .kind = 9, .detail = "Twig.DbModule", .doc = "Embedded SQLite3 and PostgreSQL database client (`open`, `null`)." },
     .{ .label = "log", .kind = 9, .detail = "Twig.Logger", .doc = "Site logger (callable as info, or via `.debug`, `.info`, `.warn`, `.error`, `.err`)." },
@@ -441,9 +454,9 @@ fn resolveFallbackTypesDir(io: Io, gpa: Allocator) ?[]u8 {
     return createPrivateTempDir(io, gpa);
 }
 
-fn writeTypesFileNoFollow(io: Io, dir: Io.Dir) !void {
+fn writeFileNoFollow(io: Io, dir: Io.Dir, name: [:0]const u8, content: []const u8) !void {
     if (!unix) {
-        try dir.writeFile(io, .{ .sub_path = "twig.d.lua", .data = twig_types });
+        try dir.writeFile(io, .{ .sub_path = name, .data = content });
         return;
     }
     const flags: std.posix.O = .{
@@ -453,51 +466,101 @@ fn writeTypesFileNoFollow(io: Io, dir: Io.Dir) !void {
         .CLOEXEC = true,
         .NOFOLLOW = true,
     };
-    const fd = std.c.openat(dir.handle, "twig.d.lua", flags, @as(std.posix.mode_t, 0o600));
+    const fd = std.c.openat(dir.handle, name.ptr, flags, @as(std.posix.mode_t, 0o600));
     if (std.posix.errno(fd) != .SUCCESS) return error.WriteFailed;
     const file: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     defer file.close(io);
     var write_buf: [4096]u8 = undefined;
     var writer = file.writer(io, &write_buf);
-    try writer.interface.writeAll(twig_types);
+    try writer.interface.writeAll(content);
     try writer.interface.flush();
 }
 
+fn writeTypesBundle(io: Io, dir: Io.Dir) !void {
+    dir.createDirPath(io, "twig") catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var sub_dir = try dir.openDir(io, "twig", .{ .follow_symlinks = false });
+    defer sub_dir.close(io);
+
+    for (embedded_type_files) |spec| {
+        if (std.mem.startsWith(u8, spec.sub_path, "twig/")) {
+            const name_slice = spec.sub_path["twig/".len..];
+            var name_buf: [64]u8 = undefined;
+            if (name_slice.len >= name_buf.len) continue;
+            @memcpy(name_buf[0..name_slice.len], name_slice);
+            name_buf[name_slice.len] = 0;
+            try writeFileNoFollow(io, sub_dir, name_buf[0..name_slice.len :0], spec.content);
+        } else {
+            var name_buf: [64]u8 = undefined;
+            if (spec.sub_path.len >= name_buf.len) continue;
+            @memcpy(name_buf[0..spec.sub_path.len], spec.sub_path);
+            name_buf[spec.sub_path.len] = 0;
+            try writeFileNoFollow(io, dir, name_buf[0..spec.sub_path.len :0], spec.content);
+        }
+    }
+}
+
+/// Export embedded Twig LuaLS type definitions into the per-user cache
+/// directory (`$XDG_CACHE_HOME/twig/lsp-types` or `~/.cache/twig/lsp-types`).
+/// Returns the allocated cache directory path on success.
+pub fn syncCachedTypes(io: Io, gpa: Allocator) ?[]u8 {
+    const types_dir = resolveFallbackTypesDir(io, gpa) orelse return null;
+    Io.Dir.cwd().createDirPath(io, types_dir) catch {
+        gpa.free(types_dir);
+        return null;
+    };
+    var dir = Io.Dir.cwd().openDir(io, types_dir, .{ .follow_symlinks = false }) catch {
+        gpa.free(types_dir);
+        return null;
+    };
+    defer dir.close(io);
+    writeTypesBundle(io, dir) catch {
+        gpa.free(types_dir);
+        return null;
+    };
+    return types_dir;
+}
+
 fn detectWorkspaceConfig(io: Io, gpa: Allocator, shared: *Shared, params: ?std.json.ObjectMap) void {
-    const p = params orelse return;
-    const root_uri = getString(p, "rootUri") orelse return;
-    if (!std.mem.startsWith(u8, root_uri, "file://")) return;
+    // Always keep the per-user cached type bundle up to date with this binary.
+    const types_dir = syncCachedTypes(io, gpa);
+
+    const p = params orelse {
+        if (types_dir) |d| gpa.free(d);
+        return;
+    };
+    const root_uri = getString(p, "rootUri") orelse {
+        if (types_dir) |d| gpa.free(d);
+        return;
+    };
+    if (!std.mem.startsWith(u8, root_uri, "file://")) {
+        if (types_dir) |d| gpa.free(d);
+        return;
+    }
     const root_path = root_uri["file://".len..];
 
-    const luarc = std.fs.path.join(gpa, &.{ root_path, ".luarc.json" }) catch return;
+    const luarc = std.fs.path.join(gpa, &.{ root_path, ".luarc.json" }) catch {
+        if (types_dir) |d| gpa.free(d);
+        return;
+    };
     defer gpa.free(luarc);
-    const luarc_c = std.fs.path.join(gpa, &.{ root_path, ".luarc.jsonc" }) catch return;
+    const luarc_c = std.fs.path.join(gpa, &.{ root_path, ".luarc.jsonc" }) catch {
+        if (types_dir) |d| gpa.free(d);
+        return;
+    };
     defer gpa.free(luarc_c);
 
     if (Io.Dir.cwd().statFile(io, luarc, .{}) catch null != null or
         Io.Dir.cwd().statFile(io, luarc_c, .{}) catch null != null)
     {
         shared.has_luarc = true;
+        if (types_dir) |d| gpa.free(d);
         return;
     }
 
-    // No .luarc.json in workspace: export embedded twig.d.lua into a per-user
-    // cache directory (never a shared predictable /tmp path) so LuaLS knows `twig.*`.
-    const types_dir = resolveFallbackTypesDir(io, gpa) orelse return;
-    errdefer gpa.free(types_dir);
-    Io.Dir.cwd().createDirPath(io, types_dir) catch {
-        gpa.free(types_dir);
-        return;
-    };
-    var dir = Io.Dir.cwd().openDir(io, types_dir, .{ .follow_symlinks = false }) catch {
-        gpa.free(types_dir);
-        return;
-    };
-    defer dir.close(io);
-    writeTypesFileNoFollow(io, dir) catch {
-        gpa.free(types_dir);
-        return;
-    };
+    // No .luarc.json in workspace: pass the cached embedded types to LuaLS.
     shared.fallback_types_dir = types_dir;
 }
 
@@ -565,10 +628,50 @@ fn luaLsReaderLoop(shared: *Shared, stdout_file: Io.File) void {
             if (shared.hasLsxError(real_uri)) continue;
 
             var out_buf: std.ArrayList(u8) = .empty;
-            appendJsonValue(arena, &out_buf, parsed.value, .from_virtual) catch continue;
+            formatFilteredPublishDiagnostics(arena, &out_buf, p) catch continue;
             shared.writeClient(out_buf.items) catch return;
         }
     }
+}
+
+fn isIgnoredVirtualDiagnostic(diag_val: std.json.Value) bool {
+    const obj = switch (diag_val) {
+        .object => |o| o,
+        else => return false,
+    };
+    const code = getString(obj, "code") orelse return false;
+    return std.mem.eql(u8, code, "trailing-space") or
+        std.mem.eql(u8, code, "codestyle-check");
+}
+
+fn formatFilteredPublishDiagnostics(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    params: std.json.ObjectMap,
+) !void {
+    try out.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{");
+    var first_key = true;
+    var it = params.iterator();
+    while (it.next()) |kv| {
+        if (!first_key) try out.append(arena, ',');
+        first_key = false;
+        try appendJsonString(arena, out, kv.key_ptr.*);
+        try out.append(arena, ':');
+        if (std.mem.eql(u8, kv.key_ptr.*, "diagnostics") and kv.value_ptr.* == .array) {
+            try out.append(arena, '[');
+            var first_diag = true;
+            for (kv.value_ptr.array.items) |item| {
+                if (isIgnoredVirtualDiagnostic(item)) continue;
+                if (!first_diag) try out.append(arena, ',');
+                first_diag = false;
+                try appendJsonValue(arena, out, item, .from_virtual);
+            }
+            try out.append(arena, ']');
+        } else {
+            try appendJsonValue(arena, out, kv.value_ptr.*, .from_virtual);
+        }
+    }
+    try out.appendSlice(arena, "}}");
 }
 
 fn replyLuaLsConfiguration(arena: Allocator, shared: *Shared, id: std.json.Value, params_opt: ?std.json.Value) !void {
@@ -588,11 +691,11 @@ fn replyLuaLsConfiguration(arena: Allocator, shared: *Shared, id: std.json.Value
     for (0..count) |i| {
         if (i > 0) try resp.append(arena, ',');
         if (!shared.has_luarc and shared.fallback_types_dir != null) {
-            try resp.appendSlice(arena, "{\"runtime\":{\"version\":\"Lua 5.5\"},\"workspace\":{\"checkThirdParty\":false,\"library\":[");
+            try resp.appendSlice(arena, "{\"runtime\":{\"version\":\"Lua 5.5\"},\"diagnostics\":{\"disable\":[\"trailing-space\"]},\"workspace\":{\"checkThirdParty\":false,\"library\":[");
             try appendJsonString(arena, &resp, shared.fallback_types_dir.?);
             try resp.appendSlice(arena, "]}}");
         } else {
-            try resp.appendSlice(arena, "{}");
+            try resp.appendSlice(arena, "{\"diagnostics\":{\"disable\":[\"trailing-space\"]}}");
         }
     }
     try resp.appendSlice(arena, "]}");
@@ -1630,4 +1733,26 @@ test "LSP markup and fallback completions" {
     out.clearRetainingCapacity();
     try buildMarkupCompletions(arena, &out, "return <button data-", 20);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"data-on:click\"") != null);
+}
+
+test "LSP filters trailing-space diagnostics from projected LSX virtual buffers" {
+    var arena_impl: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const raw =
+        \\{"uri":"file:///site/templates/index.lsx.lua","diagnostics":[
+        \\  {"code":"trailing-space","message":"Line with spaces only.","severity":4},
+        \\  {"code":"undefined-global","message":"Undefined global `foo`.","severity":2},
+        \\  {"code":"codestyle-check","message":"Formatting.","severity":4}
+        \\]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, raw, .{});
+    var out: std.ArrayList(u8) = .empty;
+    try formatFilteredPublishDiagnostics(arena, &out, parsed.value.object);
+
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "file:///site/templates/index.lsx\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "trailing-space") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "codestyle-check") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "undefined-global") != null);
 }

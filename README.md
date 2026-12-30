@@ -14,13 +14,13 @@ zig build run -- init my-site
 zig build run -- --debug my-site
 ```
 
-`twig init [dir]` scaffolds `main.lua`, `config.lua`, `templates/index.lsx`, `static/style.css`, `.luarc.json`, and `types/twig.d.lua` without overwriting existing files. The simple example listens on port 6969. A site needs a `main.lua` entry point. Its optional `config.lua` can set `address` and `port`, which default to `127.0.0.1:8000`.
+`twig init [dir]` scaffolds `main.lua`, `config.lua`, `templates/index.lsx`, and `static/style.css` without overwriting existing files, and syncs embedded Twig LuaLS type definitions to `~/.cache/twig/lsp-types`. The simple example listens on port 6969. A site needs a `main.lua` entry point. Its optional `config.lua` can set `address` and `port`, which default to `127.0.0.1:8000`.
 
 ## Lua and LSX editor support
 
 Open the repository root in an editor configured for LuaLS. The root `.luarc.json` loads the Twig definitions so `require("twig")` resolves in Lua files and route handlers get request and response types. Run `twig lsp` as an editor language server for `.lsx` files to get LSX syntax diagnostics, completions for `twig.*`, HTML tags, and Datastar attributes, and LuaLS forwarding.
 
-For a site in a separate workspace, `twig init` generates `.luarc.json` and `types/twig.d.lua` automatically, or export the embedded definitions manually with `twig types > types/twig.d.lua`. Twig provides the actual module when it runs the site.
+For a site in a separate workspace, `twig lsp` and `twig init` automatically keep `~/.cache/twig/lsp-types` synced with the embedded definitions so individual repos don't need a committed `types/twig.d.lua`. You can also export them manually with `twig types > types/twig.d.lua`. Twig provides the actual module when it runs the site.
 
 ## Twig demo sites
 

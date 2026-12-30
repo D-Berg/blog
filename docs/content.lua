@@ -342,7 +342,7 @@ twig help]=],
                         headers = { "Command / Flag", "Behavior" },
                         rows = {
                             { "`serve [dir]`", "Starts the server for `dir` (default command when omitted; `dir` defaults to `.`)." },
-                            { "`init [dir]`", "Scaffolds a starter site (`main.lua`, `config.lua`, `templates/`, `static/`, `.luarc.json`, `types/twig.d.lua`) and exits." },
+                            { "`init [dir]`", "Scaffolds a starter site (`main.lua`, `config.lua`, `templates/`, `static/`) and syncs cached LuaLS types to `~/.cache/twig/lsp-types`." },
                             { "`test [dir]`", "Runs the site's `test.lua` with an in-memory HTTP client and exits." },
                             { "`types`", "Prints the embedded `twig.d.lua` LuaLS type definitions to stdout and exits." },
                             { "`lsp`", "Starts the built-in LSX language server over stdio (diagnostics, completions, hover, and LuaLS forwarding)." },
@@ -1413,7 +1413,7 @@ end)]],
                     },
                     {
                         kind = "p",
-                        text = "For a site stored in a separate repository, `twig init` creates `.luarc.json` and `types/twig.d.lua` automatically. To refresh the definitions manually, export them with `twig types`:",
+                        text = "For a site stored in a separate repository, `twig lsp` and `twig init` automatically sync the embedded type definitions into `~/.cache/twig/lsp-types` (or `$XDG_CACHE_HOME/twig/lsp-types`) so you don't need to commit `types/twig.d.lua` in every repo. To export them manually:",
                     },
                     {
                         kind = "code",

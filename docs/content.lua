@@ -208,7 +208,7 @@ zig build test]],
     twig.d.lua      -- Embedded Twig type definitions
   templates/        -- LSX templates rendered by twig.render()
     index.lsx
-  static/           -- Files served by twig.static()
+  static/           -- Static files routed automatically at /
     style.css]],
                     },
                 },
@@ -393,7 +393,7 @@ twig help]=],
                 blocks = {
                     {
                         kind = "p",
-                        text = "A background task always snapshots file metadata (inode, kind, size, mtime, ctime) across the site directory every 250 ms, including subdirectories. It skips `.git` directories and SQLite database/WAL/SHM/journal files, and does not follow symlinks.",
+                        text = "A background task always snapshots file metadata (inode, kind, size, mtime, ctime) across the site directory every 250 ms, including subdirectories. It skips hidden files and directories (names starting with `.`) and SQLite database/WAL/SHM/journal files, and does not follow symlinks.",
                     },
                     {
                         kind = "p",
@@ -1076,7 +1076,7 @@ end)]=],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Call `twig.static(prefix, directory)` in `main.lua` to serve files from `<site>/<directory>` under `<prefix>`. Internally, Twig registers a `GET` wildcard route at `<prefix>/*path` (which also responds to `HEAD`).",
+                        text = "Files and subdirectories inside `<site>/static` are routed automatically at `/` for `GET` and `HEAD` (for example, `static/style.css` is served at `/style.css` and `static/images/logo.png` at `/images/logo.png`), skipping hidden paths and symlinks. Explicit routes registered in `main.lua` override matching static paths. Call `twig.static(prefix, directory)` to mount another directory or custom URL prefix as a `GET` wildcard route at `<prefix>/*path`.",
                     },
                     {
                         kind = "code",

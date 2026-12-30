@@ -122,7 +122,7 @@ Use `twig.json.encode(value)` when you only need JSON text. `twig.json.null` is 
 
 ## Static files
 
-`twig.static("/assets", "static")` serves GET and HEAD requests from the site's `static` directory under `/assets`. Twig streams regular files and returns an ETag. Requests with a matching `If-None-Match` receive `304 Not Modified`. Paths inside the static directory cannot traverse symlinks.
+Files and nested directories inside the site's `static` directory are routed automatically at `/` (for example, `static/style.css` at `/style.css` and `static/images/logo.png` at `/images/logo.png`), skipping hidden paths and symlinks; explicit routes in `main.lua` take precedence. You can also call `twig.static("/assets", "static")` to serve any site-relative directory under a custom URL prefix. Twig streams regular files and returns an ETag. Requests with a matching `If-None-Match` receive `304 Not Modified`. Paths inside a static directory cannot traverse symlinks.
 
 ## LSX interpolation
 
@@ -164,7 +164,7 @@ The simulation returns `twig.datastar.stream(function(patch) ... end)` from a ro
 zig build run -- examples/simple
 ```
 
-Twig always scans the site directory every 250 ms, including nested directories, detecting edits, additions, replacements, and deletions. It skips `.git` directories and SQLite database/WAL/SHM/journal files, and does not follow symlinks inside the site. Each Lua state reloads its routes the next time it handles a request and keeps its previous state if loading or running `main.lua` fails. With `--debug`, open browser tabs reload automatically and `main.lua` reload errors are shown in the browser. Restart the server after changing settings in `config.lua`.
+Twig always scans the site directory every 250 ms, including nested directories, detecting edits, additions, replacements, and deletions. It skips hidden files and directories (names starting with `.`) and SQLite database/WAL/SHM/journal files, and does not follow symlinks inside the site. Each Lua state reloads its routes the next time it handles a request and keeps its previous state if loading or running `main.lua` fails. With `--debug`, open browser tabs reload automatically and `main.lua` reload errors are shown in the browser. Restart the server after changing settings in `config.lua`.
 
 ## Connection timeouts and shutdown
 

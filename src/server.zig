@@ -18,6 +18,7 @@ const lsx = @import("lsx.zig");
 const static_files = @import("static_files.zig");
 const Watcher = @import("watch.zig");
 const error_page = @import("error_page.zig");
+const diagnostic = @import("diagnostic.zig");
 
 extern fn lua_next(state: *zlua.LuaState, index: c_int) c_int;
 
@@ -177,7 +178,11 @@ pub fn listen(
         lua.doFile(io, config_path) catch |err| {
             const msg = luaErrorMessage(&lua);
             if (err != error.File or std.mem.indexOf(u8, msg, "FileNotFound") == null) {
-                log.warn("Could not load {s}: {s}", .{ config_path, msg });
+                diagnostic.report(gpa, msg, .{
+                    .level = .warn,
+                    .note = "while loading `config.lua`, using defaults",
+                    .source = .{ .io = io, .site_path = path },
+                });
             }
             break :load_main_and_config;
         };
@@ -543,7 +548,10 @@ fn loadMain(io: Io, gpa: Allocator, lua: *const zlua.State, site: *const Site) !
     defer gpa.free(source);
 
     lua.loadBuffer(source, site.chunk_name) catch |err| {
-        log.warn("Could not load {s}: {s}", .{ site.main_path, luaErrorMessage(lua) });
+        diagnostic.report(gpa, luaErrorMessage(lua), .{
+            .level = .err,
+            .source = .{ .io = io, .site_path = site.path },
+        });
         return err;
     };
 }
@@ -561,6 +569,9 @@ pub fn runTests(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) !voi
     defer site.deinit();
     var pool = try LuaPool.init(io, gpa, &site, 1);
     defer pool.deinit();
+    if (pool.workers[0]) |*first_worker| {
+        site.syncStaticSnapshot(io, first_worker.active, 0);
+    }
 
     var lua: zlua.State = .{ .gpa = gpa };
     try lua.new(0);
@@ -568,7 +579,10 @@ pub fn runTests(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) !voi
     lua.openLibs();
     const test_path = try std.fs.path.join(arena, &.{ path, "test.lua" });
     lua.loadFile(io, test_path) catch |err| {
-        log.err("Could not load {s}: {s}", .{ test_path, luaErrorMessage(&lua) });
+        diagnostic.report(gpa, luaErrorMessage(&lua), .{
+            .level = .err,
+            .source = .{ .io = io, .site_path = path },
+        });
         return err;
     };
 
@@ -581,7 +595,10 @@ pub fn runTests(io: Io, gpa: Allocator, arena: Allocator, path: []const u8) !voi
     lua.pushCClosure(TestTransport.send, 1);
     try lua.pcall(1, 1, 0);
     lua.pcall(1, 0, 0) catch |err| {
-        log.err("{s}: {s}", .{ test_path, luaErrorMessage(&lua) });
+        diagnostic.report(gpa, luaErrorMessage(&lua), .{
+            .level = .err,
+            .source = .{ .io = io, .site_path = path },
+        });
         return err;
     };
 }
@@ -764,6 +781,8 @@ const LuaSite = struct {
         lua.setField(preload, "etlua");
         lua.pop(2);
 
+        try registerDefaultStatic(io, gpa, site.path, &self.router);
+
         if (compiled) |script| {
             try lua.loadBuffer(script, site.chunk_name);
         } else {
@@ -775,7 +794,10 @@ const LuaSite = struct {
         lua.pcall(0, 0, 0) catch |err| {
             const msg = luaErrorMessage(lua);
             if (err_out) |out| out.* = gpa.dupe(u8, msg) catch null;
-            log.warn("Could not execute {s}: {s}", .{ site.main_path, msg });
+            diagnostic.report(gpa, msg, .{
+                .level = .err,
+                .source = .{ .io = io, .site_path = site.path },
+            });
             return err;
         };
 
@@ -894,6 +916,8 @@ fn logRoutes(arena: Allocator, r: *const Router) void {
     for (list.items) |route| {
         if (route.static_dir) |dir| {
             log.info("  {s:<6} {s:<28} -> static({s})", .{ @tagName(route.method), route.pattern, dir });
+        } else if (route.static_file) |file| {
+            log.info("  {s:<6} {s:<28} -> {s}/{s}", .{ @tagName(route.method), route.pattern, file.dir, file.relative });
         } else if (route.name) |name| {
             log.info("  {s:<6} {s:<28} [{s}]", .{ @tagName(route.method), route.pattern, name });
         } else {
@@ -1027,12 +1051,21 @@ fn dispatch(
             if (site.static_rev == site.revision.load(.acquire)) {
                 var static_params: router.Params = .empty;
                 const match = try site.static_router.findHandler(arena, request.path, request.method, &static_params);
-                if (match == .handler and match.handler == .static_dir) {
-                    static_dir = try arena.dupe(u8, match.handler.static_dir);
-                    relative = static_params.get("path");
-                    custom_not_found = site.static_custom_not_found;
-                    custom_failure = site.static_custom_failure;
-                }
+                if (match == .handler) switch (match.handler) {
+                    .static_dir => |dir| {
+                        static_dir = try arena.dupe(u8, dir);
+                        relative = static_params.get("path");
+                        custom_not_found = site.static_custom_not_found;
+                        custom_failure = site.static_custom_failure;
+                    },
+                    .static_file => |file| {
+                        static_dir = try arena.dupe(u8, file.dir);
+                        relative = try arena.dupe(u8, file.relative);
+                        custom_not_found = site.static_custom_not_found;
+                        custom_failure = site.static_custom_failure;
+                    },
+                    .lua => {},
+                };
             }
         }
         if (static_dir) |directory| {
@@ -1046,7 +1079,7 @@ fn dispatch(
     try worker.refresh(site);
 
     if (site.copyReloadError(io, arena)) |reload_err| {
-        try error_page.respond(req, request.path, worker.active.ctx.gpa, true, reload_err);
+        try error_page.respond(io, req, request.path, site.path, worker.active.ctx.gpa, true, reload_err);
         return .{ .status = .internal_server_error };
     }
 
@@ -1076,14 +1109,26 @@ fn dispatch(
         },
     };
 
-    if (handler == .static_dir) {
-        const directory = try arena.dupe(u8, handler.static_dir);
-        const custom_not_found = worker.active.ctx.on_not_found != null;
-        const custom_failure = !site.debug and worker.active.ctx.on_internal_server_error != null;
-        const relative = params.get("path").?;
-        lua_sites.release(io, worker);
-        leased = false;
-        return serveStatic(io, arena, flate_buf, site, lua_sites, req, request, directory, relative, custom_not_found, custom_failure);
+    switch (handler) {
+        .static_dir => |dir| {
+            const directory = try arena.dupe(u8, dir);
+            const custom_not_found = worker.active.ctx.on_not_found != null;
+            const custom_failure = !site.debug and worker.active.ctx.on_internal_server_error != null;
+            const relative = params.get("path").?;
+            lua_sites.release(io, worker);
+            leased = false;
+            return serveStatic(io, arena, flate_buf, site, lua_sites, req, request, directory, relative, custom_not_found, custom_failure);
+        },
+        .static_file => |file| {
+            const directory = try arena.dupe(u8, file.dir);
+            const relative = try arena.dupe(u8, file.relative);
+            const custom_not_found = worker.active.ctx.on_not_found != null;
+            const custom_failure = !site.debug and worker.active.ctx.on_internal_server_error != null;
+            lua_sites.release(io, worker);
+            leased = false;
+            return serveStatic(io, arena, flate_buf, site, lua_sites, req, request, directory, relative, custom_not_found, custom_failure);
+        },
+        .lua => {},
     }
 
     const fields = request.decodeFields(arena) catch |err| switch (err) {
@@ -1153,7 +1198,7 @@ fn dispatch(
             return .{ .status = .service_unavailable };
         }
         defer _ = site.streams.active.fetchSub(1, .monotonic);
-        try respondDatastarStream(io, req, lua);
+        try respondDatastarStream(io, worker.active.ctx.gpa, site.path, req, lua);
         return .{ .status = .ok, .close = true };
     }
 
@@ -1313,9 +1358,9 @@ fn respondHandlerError(
     message: []const u8,
 ) !void {
     if (try respondCustomError(arena, flate_buf, active, req, request, params, fields, .internal_server_error)) {
-        log.err("{t} {s} failed: {s}", .{ request.method, request.path, message });
+        error_page.logRequestError(active.ctx.io, active.ctx.gpa, active.ctx.site_path, request.method, request.path, message);
     } else {
-        try error_page.respond(req, request.path, active.ctx.gpa, active.ctx.debug, message);
+        try error_page.respond(active.ctx.io, req, request.path, active.ctx.site_path, active.ctx.gpa, active.ctx.debug, message);
     }
 }
 
@@ -1358,7 +1403,13 @@ fn respondCustomError(
     http.Request.pushLuaLazy(lua);
     lua.pcall(1, 1, traceback) catch {
         try ctx.io.checkCancel();
-        log.warn("Custom {d} handler failed: {s}", .{ @backingInt(status), luaErrorMessage(lua) });
+        var note_buf: [64]u8 = undefined;
+        const note = std.fmt.bufPrint(&note_buf, "while running custom {d} error handler", .{@backingInt(status)}) catch null;
+        diagnostic.report(ctx.gpa, luaErrorMessage(lua), .{
+            .level = .warn,
+            .note = note,
+            .source = .{ .io = ctx.io, .site_path = ctx.site_path },
+        });
         return false;
     };
     var response = http.Response.fromLua(lua, arena, "", status) catch |err| switch (err) {
@@ -1460,7 +1511,7 @@ test "Datastar patches frame every line as event data" {
     );
 }
 
-fn respondDatastarStream(io: Io, req: *std.http.Server.Request, lua: *const zlua.State) Io.Cancelable!void {
+fn respondDatastarStream(io: Io, gpa: Allocator, site_path: []const u8, req: *std.http.Server.Request, lua: *const zlua.State) Io.Cancelable!void {
     var buffer: [4096]u8 = undefined;
     var body = req.respondStreaming(&buffer, .{ .respond_options = .{
         .keep_alive = false,
@@ -1483,7 +1534,11 @@ fn respondDatastarStream(io: Io, req: *std.http.Server.Request, lua: *const zlua
     lua.pushCClosure(datastarPatch, 1);
     lua.pcall(1, 0, 0) catch {
         if (!stream.canceled and !stream.disconnected)
-            log.warn("Datastar stream failed: {s}", .{luaErrorMessage(lua)});
+            diagnostic.report(gpa, luaErrorMessage(lua), .{
+                .level = .warn,
+                .note = "in Datastar stream",
+                .source = .{ .io = io, .site_path = site_path },
+            });
     };
     if (stream.canceled) return error.Canceled;
     if (stream.disconnected) return;
@@ -1992,6 +2047,64 @@ fn twig_static(s: ?*zlua.LuaState) callconv(.c) c_int {
     return 0;
 }
 
+fn registerDefaultStatic(io: Io, gpa: Allocator, site_path: []const u8, routes: *Router) !void {
+    const static_root = try std.fs.path.join(gpa, &.{ site_path, "static" });
+    defer gpa.free(static_root);
+
+    const dir = Io.Dir.cwd().openDir(io, static_root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.AccessDenied => return,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var relative: std.ArrayList(u8) = .empty;
+    defer relative.deinit(gpa);
+    try registerStaticDirEntries(io, gpa, dir, &relative, routes, 0);
+}
+
+fn registerStaticDirEntries(
+    io: Io,
+    gpa: Allocator,
+    dir: Io.Dir,
+    relative: *std.ArrayList(u8),
+    routes: *Router,
+    depth: usize,
+) !void {
+    if (depth >= Router.max_depth) return;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.AccessDenied => continue,
+            else => return err,
+        };
+
+        const parent_len = relative.items.len;
+        defer relative.shrinkRetainingCapacity(parent_len);
+        if (parent_len > 0) try relative.append(gpa, '/');
+        try relative.appendSlice(gpa, entry.name);
+
+        switch (stat.kind) {
+            .file => {
+                const route_path = try std.fmt.allocPrint(gpa, "/{s}", .{relative.items});
+                defer gpa.free(route_path);
+                if (try routes.addStaticFile(gpa, route_path, "static", relative.items)) |previous| {
+                    previous.deinit(gpa);
+                }
+            },
+            .directory => {
+                const child = dir.openDir(io, entry.name, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir, error.SymLinkLoop, error.AccessDenied => continue,
+                    else => return err,
+                };
+                defer child.close(io);
+                try registerStaticDirEntries(io, gpa, child, relative, routes, depth + 1);
+            },
+            else => {},
+        }
+    }
+}
+
 fn registerStatic(ctx: *LuaContext, lua: *const zlua.State, route: []const u8, directory: []const u8) !void {
     const owned = try ctx.gpa.dupe(u8, directory);
     errdefer ctx.gpa.free(owned);
@@ -2002,7 +2115,7 @@ fn registerStatic(ctx: *LuaContext, lua: *const zlua.State, route: []const u8, d
 fn releaseRoute(gpa: Allocator, lua: *const zlua.State, handler: Router.RouteHandler) void {
     switch (handler) {
         .lua => |ref| lua.unref(zlua.REGISTRYINDEX, ref),
-        .static_dir => handler.deinit(gpa),
+        .static_dir, .static_file => handler.deinit(gpa),
     }
 }
 
@@ -2328,6 +2441,82 @@ test "HTTP helpers, hooks, cookies, multipart, gzip, and namespaced stdlib end-t
         \\
         \\local ext = client:get("/plain/hello.html")
         \\assert(ext.status == 200 and ext.headers["content-type"] ~= "text/html" and ext.headers["content-type"] ~= "text/html; charset=utf-8")
+        ,
+    });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try runTests(io, gpa, arena.allocator(), site_dir);
+}
+
+test "static directory files and nested paths are routed automatically" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var site_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const site_len = try tmp.dir.realPath(io, &site_path_buf);
+    const site_dir = site_path_buf[0..site_len];
+
+    try tmp.dir.createDirPath(io, "static/images");
+    try tmp.dir.createDirPath(io, "static/.secret");
+    try tmp.dir.writeFile(io, .{ .sub_path = "static/style.css", .data = "body { color: black; }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "static/images/chess-board.jpg", .data = "jpeg-bytes" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "static/override.txt", .data = "from-static" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "static/.DS_Store", .data = "hidden" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "static/.secret/key.txt", .data = "hidden-dir" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "static/images/.hidden.jpg", .data = "hidden-img" });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.lua",
+        .data =
+        \\local twig = require("twig")
+        \\
+        \\twig.get("/", function()
+        \\  return "home"
+        \\end)
+        \\
+        \\twig.get("/override.txt", function()
+        \\  return twig.text("from-lua")
+        \\end)
+        \\
+        \\twig.get("/:slug", function(req)
+        \\  return twig.text("slug:" .. req.params.slug)
+        \\end)
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "test.lua",
+        .data =
+        \\local client = ...
+        \\
+        \\local css = client:get("/style.css")
+        \\assert(css.status == 200 and css.body == "body { color: black; }")
+        \\assert(css.headers["content-type"] == "text/css; charset=utf-8")
+        \\
+        \\local img = client:get("/images/chess-board.jpg")
+        \\assert(img.status == 200 and img.body == "jpeg-bytes")
+        \\assert(img.headers["content-type"] == "image/jpeg")
+        \\
+        \\local head_img = client:request("HEAD", "/images/chess-board.jpg")
+        \\assert(head_img.status == 200 and head_img.body == "")
+        \\assert(head_img.headers["content-length"] == "10")
+        \\
+        \\-- Explicit Lua route overrides static file on the same path.
+        \\local ov = client:get("/override.txt")
+        \\assert(ov.status == 200 and ov.body == "from-lua")
+        \\
+        \\-- Parameterized route still handles non-static paths.
+        \\local slug = client:get("/about")
+        \\assert(slug.status == 200 and slug.body == "slug:about")
+        \\
+        \\-- Hidden files and folders in static/ are not routed.
+        \\assert(client:get("/.secret/key.txt").status == 404)
+        \\assert(client:get("/images/.hidden.jpg").status == 404)
+        \\-- Missing nested path returns 404 on GET and POST (not 405).
+        \\assert(client:get("/images/missing.jpg").status == 404)
+        \\assert(client:request("POST", "/images/missing.jpg").status == 404)
         ,
     });
 

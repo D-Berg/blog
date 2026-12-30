@@ -115,7 +115,7 @@ const Signature = struct {
 
     fn fromStat(stat: Io.File.Stat) Signature {
         if (stat.kind == .directory) {
-            // Directory mtime/ctime changes when ignored files (.git, SQLite WAL/SHM)
+            // Directory mtime/ctime changes when ignored files (hidden paths, SQLite WAL/SHM)
             // are created or removed; real additions/deletions appear as child entries.
             return .{
                 .inode = stat.inode,
@@ -199,7 +199,7 @@ const Snapshot = struct {
 };
 
 fn shouldIgnore(name: []const u8) bool {
-    if (std.mem.eql(u8, name, ".git")) return true;
+    if (std.mem.startsWith(u8, name, ".")) return true;
     inline for (.{
         ".sqlite",         ".sqlite-wal",  ".sqlite-shm",  ".sqlite-journal",
         ".sqlite3",        ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal",
@@ -222,6 +222,18 @@ test "watch detects nested edits, atomic saves, and deletion" {
     defer watcher.deinit();
     try std.testing.expect(!try watcher.scan(io));
 
+    // Hidden files and directories (e.g. .git, .jj, .env, nested hidden dirs) must not trigger reloads.
+    try tmp.dir.createDirPath(io, ".git/objects");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.createDirPath(io, ".jj/repo");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".jj/repo/op_heads", .data = "op" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".DS_Store", .data = "meta" });
+    try std.testing.expect(!try watcher.scan(io));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".jj/repo/op_heads", .data = "op2" });
+    try tmp.dir.deleteFile(io, ".DS_Store");
+    try std.testing.expect(!try watcher.scan(io));
+
     // SQLite database & WAL/SHM writes must not trigger site reloads.
     try tmp.dir.writeFile(io, .{ .sub_path = "app.sqlite", .data = "db" });
     try tmp.dir.writeFile(io, .{ .sub_path = "app.sqlite-wal", .data = "wal" });
@@ -231,6 +243,12 @@ test "watch detects nested edits, atomic saves, and deletion" {
     try tmp.dir.createDirPath(io, "templates");
     try tmp.dir.writeFile(io, .{ .sub_path = "templates/page.lsx", .data = "original" });
     try std.testing.expect(try watcher.scan(io));
+    try std.testing.expect(!try watcher.scan(io));
+
+    // Nested hidden files and directories inside watched subdirectories must also be ignored.
+    try tmp.dir.createDirPath(io, "templates/.cache");
+    try tmp.dir.writeFile(io, .{ .sub_path = "templates/.cache/tmp", .data = "cached" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "templates/.page.lsx.swp", .data = "swap" });
     try std.testing.expect(!try watcher.scan(io));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "templates/page.lsx", .data = "edited" });

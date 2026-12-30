@@ -7,8 +7,6 @@ const twig_types = @embedFile("twig.d.lua");
 const starter_main_lua =
     \\local twig = require("twig")
     \\
-    \\twig.static("/static", "static")
-    \\
     \\twig.get("/", function()
     \\    return twig.render("templates/index.lsx", {
     \\        title = "Hello from Twig",
@@ -42,7 +40,7 @@ const starter_index_lsx =
     \\    <meta charset="utf-8" />
     \\    <meta name="viewport" content="width=device-width, initial-scale=1" />
     \\    <title>{ props.title }</title>
-    \\    <link rel="stylesheet" href="/static/style.css" />
+    \\    <link rel="stylesheet" href="/style.css" />
     \\</head>
     \\<body>
     \\    <main>

@@ -24,19 +24,32 @@ pub const Router = struct {
 
     const NodeId = u32;
     const root: NodeId = 0;
-    const max_depth = 128;
+    pub const max_depth = 128;
 
     pub const empty = Self{};
 
     nodes: std.ArrayListUnmanaged(Node) = .empty,
     named: std.StringHashMapUnmanaged([]const u8) = .empty,
 
+    pub const StaticFile = struct {
+        dir: []const u8,
+        relative: []const u8,
+    };
+
     pub const RouteHandler = union(enum) {
         lua: zlua.Idx,
         static_dir: []const u8,
+        static_file: StaticFile,
 
         pub fn deinit(handler: RouteHandler, gpa: Allocator) void {
-            if (handler == .static_dir) gpa.free(handler.static_dir);
+            switch (handler) {
+                .lua => {},
+                .static_dir => |dir| gpa.free(dir),
+                .static_file => |file| {
+                    gpa.free(file.dir);
+                    gpa.free(file.relative);
+                },
+            }
         }
     };
 
@@ -152,6 +165,62 @@ pub const Router = struct {
         return if (previous) |route| route.handler else null;
     }
 
+    pub fn addStaticFile(self: *Self, gpa: Allocator, path: []const u8, dir: []const u8, relative: []const u8) !?RouteHandler {
+        if (path.len == 0 or path[0] != '/') return error.InvalidRoutePath;
+
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        var depth: usize = 0;
+        while (parts.next()) |_| {
+            depth += 1;
+            if (depth > max_depth) return error.InvalidRoutePath;
+        }
+        if (depth == 0) return error.InvalidRoutePath;
+
+        if (self.nodes.items.len == 0) try self.nodes.append(gpa, .{ .kind = .static, .segment = "" });
+
+        var node = root;
+        parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |part| {
+            if (self.findChild(node, .static, part)) |child| {
+                node = child;
+                continue;
+            }
+
+            const child = std.math.cast(NodeId, self.nodes.items.len) orelse return error.TooManyRouteNodes;
+            try self.nodes.items[node].children.ensureUnusedCapacity(gpa, 1);
+            try self.nodes.ensureUnusedCapacity(gpa, 1);
+            const child_segment = try gpa.dupe(u8, part);
+            self.nodes.appendAssumeCapacity(.{ .segment = child_segment, .kind = .static });
+            self.nodes.items[node].children.appendAssumeCapacity(child);
+            node = child;
+        }
+
+        const owned_dir = try gpa.dupe(u8, dir);
+        errdefer gpa.free(owned_dir);
+        const owned_rel = try gpa.dupe(u8, relative);
+        errdefer gpa.free(owned_rel);
+        const pattern = try gpa.dupe(u8, path);
+        errdefer gpa.free(pattern);
+
+        self.nodes.lockPointers();
+        defer self.nodes.unlockPointers();
+        const slot = self.nodes.items[node].routes.getPtr(.GET);
+        const previous = slot.*;
+        slot.* = .{
+            .pattern = pattern,
+            .name = null,
+            .handler = .{ .static_file = .{ .dir = owned_dir, .relative = owned_rel } },
+        };
+        if (previous) |route| {
+            if (route.name) |key| {
+                _ = self.named.remove(key);
+                gpa.free(key);
+            }
+            gpa.free(route.pattern);
+        }
+        return if (previous) |route| route.handler else null;
+    }
+
     fn findChild(self: *const Self, node: NodeId, kind: Node.Kind, segment: []const u8) ?NodeId {
         for (self.nodes.items[node].children.items) |child_id| {
             const child = &self.nodes.items[child_id];
@@ -184,6 +253,7 @@ pub const Router = struct {
         const routes = &self.nodes.items[node_id].routes;
         const selected = routes.get(method) orelse if (method == .HEAD) routes.get(.GET) else null;
         if (selected) |route| {
+            if (route.handler == .static_file) return .{ .handler = route.handler };
             var pattern = std.mem.tokenizeScalar(u8, route.pattern, '/');
             var segments = std.mem.tokenizeScalar(u8, path, '/');
             while (pattern.next()) |part| {
@@ -210,6 +280,7 @@ pub const Router = struct {
         pattern: []const u8,
         name: ?[]const u8,
         static_dir: ?[]const u8,
+        static_file: ?StaticFile,
     };
 
     pub fn collectRoutes(self: *const Self, allocator: Allocator, out: *std.ArrayList(RouteInfo)) !void {
@@ -222,7 +293,11 @@ pub const Router = struct {
                         .name = route.name,
                         .static_dir = switch (route.handler) {
                             .static_dir => |d| d,
-                            .lua => null,
+                            else => null,
+                        },
+                        .static_file = switch (route.handler) {
+                            .static_file => |f| f,
+                            else => null,
                         },
                     });
                 }
@@ -233,7 +308,9 @@ pub const Router = struct {
     pub fn hasStaticRoutes(self: *const Self) bool {
         for (self.nodes.items) |node| {
             for (node.routes.values) |slot| {
-                if (slot) |route| if (route.handler == .static_dir) return true;
+                if (slot) |route| {
+                    if (route.handler == .static_dir or route.handler == .static_file) return true;
+                }
             }
         }
         return false;
@@ -246,12 +323,19 @@ pub const Router = struct {
         for (self.nodes.items) |node| {
             for (std.enums.values(Method)) |method| {
                 if (node.routes.get(method)) |route| {
-                    const handler: RouteHandler = switch (route.handler) {
-                        .lua => .{ .lua = 0 },
-                        .static_dir => |dir| .{ .static_dir = try gpa.dupe(u8, dir) },
-                    };
-                    errdefer handler.deinit(gpa);
-                    _ = try copy.addNamedRoute(gpa, route.pattern, handler, method, route.name);
+                    switch (route.handler) {
+                        .lua => {
+                            _ = try copy.addNamedRoute(gpa, route.pattern, .{ .lua = 0 }, method, route.name);
+                        },
+                        .static_dir => |dir| {
+                            const handler: RouteHandler = .{ .static_dir = try gpa.dupe(u8, dir) };
+                            errdefer handler.deinit(gpa);
+                            _ = try copy.addNamedRoute(gpa, route.pattern, handler, method, route.name);
+                        },
+                        .static_file => |file| {
+                            _ = try copy.addStaticFile(gpa, route.pattern, file.dir, file.relative);
+                        },
+                    }
                 }
             }
         }
@@ -334,4 +418,39 @@ test "route specificity, method fallback, and selected parameter names" {
     try std.testing.expectEqual(@as(zlua.Idx, 5), post.handler.lua);
     try std.testing.expectEqualStrings("stone", params.get("slug").?);
     try std.testing.expect(params.get("name") == null);
+}
+
+test "static file routes match literally, beat params, yield to explicit overrides, and clone cleanly" {
+    const allocator = std.testing.allocator;
+    var router: Router = .empty;
+    defer router.deinit(allocator);
+
+    _ = try router.addStaticFile(allocator, "/style.css", "static", "style.css");
+    _ = try router.addStaticFile(allocator, "/images/chess-board.jpg", "static", "images/chess-board.jpg");
+    _ = try router.addStaticFile(allocator, "/:literal/*star", "static", ":literal/*star");
+    _ = try router.addStaticFile(allocator, "/override.txt", "static", "override.txt");
+    if (try router.addRoute(allocator, "/override.txt", .{ .lua = 9 }, .GET)) |prev| prev.deinit(allocator);
+    _ = try router.addRoute(allocator, "/:slug", .{ .lua = 10 }, .GET);
+
+    try std.testing.expect(router.hasStaticRoutes());
+
+    var cloned = try router.cloneWithoutLua(allocator);
+    defer cloned.deinit(allocator);
+
+    var params: Params = .empty;
+    defer params.deinit(allocator);
+
+    const img = try cloned.findHandler(allocator, "/images/chess-board.jpg", .GET, &params);
+    try std.testing.expectEqualStrings("static", img.handler.static_file.dir);
+    try std.testing.expectEqualStrings("images/chess-board.jpg", img.handler.static_file.relative);
+
+    const literal_special = try cloned.findHandler(allocator, "/:literal/*star", .HEAD, &params);
+    try std.testing.expectEqualStrings(":literal/*star", literal_special.handler.static_file.relative);
+
+    const overridden = try router.findHandler(allocator, "/override.txt", .GET, &params);
+    try std.testing.expectEqual(@as(zlua.Idx, 9), overridden.handler.lua);
+
+    const param_match = try router.findHandler(allocator, "/about", .GET, &params);
+    try std.testing.expectEqual(@as(zlua.Idx, 10), param_match.handler.lua);
+    try std.testing.expectEqualStrings("about", params.get("slug").?);
 }

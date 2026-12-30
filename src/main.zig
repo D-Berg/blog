@@ -6,6 +6,7 @@ const zalloc = @import("zalloc");
 const server = @import("server.zig");
 const lsp = @import("lsp.zig");
 const site_init = @import("init.zig");
+const diagnostic = @import("diagnostic.zig");
 
 const log = std.log.scoped(.server);
 const twig_types = @embedFile("twig.d.lua");
@@ -167,7 +168,9 @@ pub fn main(init: std.process.Init) !void {
 
     var bad_arg: ?[]const u8 = null;
     const cmd = parseArgs(args_list.items, &bad_arg) catch |err| {
-        log.err("Unexpected argument '{s}'.\n{s}", .{ bad_arg orelse "", usage });
+        var msg_buf: [256]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "unexpected argument `{s}`", .{bad_arg orelse ""}) catch "unexpected argument";
+        diagnostic.report(gpa, msg, .{ .level = .err, .note = "run `twig help` for usage" });
         return err;
     };
 
@@ -272,4 +275,6 @@ test "all" {
     _ = @import("lsp.zig");
     _ = @import("init.zig");
     _ = @import("stdlib.zig");
+    _ = @import("diagnostic.zig");
+    _ = @import("error_page.zig");
 }

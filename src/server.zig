@@ -2247,21 +2247,48 @@ fn lsxModuleSearcher(s: ?*zlua.LuaState) callconv(.c) c_int {
     rel_buf[rel_len] = 0;
     const relative: [:0]const u8 = rel_buf[0..rel_len :0];
 
-    if (!stdlib.isSafeRelativePath(relative)) {
-        _ = lua.pushfString("\n\tno lsx file '%s'", .{relative.ptr});
-        return 1;
-    }
+    const file_found: ?[:0]const u8 = blk: {
+        if (stdlib.isSafeRelativePath(relative)) {
+            if (stdlib.openSafeSiteFile(ctx.io, ctx.site_path, relative)) |file| {
+                file.close(ctx.io);
+                break :blk relative;
+            } else |err| {
+                if (err == error.Canceled) ctx.io.recancel();
+            }
+        }
+        if (!std.mem.startsWith(u8, relative, "templates/")) {
+            var tpl_buf: [544]u8 = undefined;
+            const prefix = "templates/";
+            if (prefix.len + rel_len < tpl_buf.len) {
+                @memcpy(tpl_buf[0..prefix.len], prefix);
+                @memcpy(tpl_buf[prefix.len .. prefix.len + rel_len], relative);
+                const tpl_len = prefix.len + rel_len;
+                tpl_buf[tpl_len] = 0;
+                const tpl_rel: [:0]const u8 = tpl_buf[0..tpl_len :0];
+                if (stdlib.isSafeRelativePath(tpl_rel)) {
+                    if (stdlib.openSafeSiteFile(ctx.io, ctx.site_path, tpl_rel)) |file| {
+                        file.close(ctx.io);
+                        _ = lua.pushLightUserdata(ctx);
+                        lua.pushCClosure(lsxModuleLoader, 1);
+                        _ = lua.pushLString(tpl_rel);
+                        return 2;
+                    } else |err| {
+                        if (err == error.Canceled) ctx.io.recancel();
+                    }
+                }
+            }
+        }
+        break :blk null;
+    };
 
-    const file = stdlib.openSafeSiteFile(ctx.io, ctx.site_path, relative) catch |err| {
-        if (err == error.Canceled) ctx.io.recancel();
+    const resolved = file_found orelse {
         _ = lua.pushfString("\n\tno lsx file '%s'", .{relative.ptr});
         return 1;
     };
-    file.close(ctx.io);
 
     lua.pushLightUserdata(ctx);
     lua.pushCClosure(lsxModuleLoader, 1);
-    _ = lua.pushLString(relative);
+    _ = lua.pushLString(resolved);
     return 2;
 }
 
@@ -2694,17 +2721,21 @@ test "LSX components can be imported via require or twig.component and used as c
         ,
     });
     try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/Skeleton.lsx",
+        .data =
+        \\local props, children = ...
+        \\return <><!DOCTYPE html><html><head><title>{props.title}</title></head><body>{children}</body></html></>
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
         .sub_path = "templates/page.lsx",
         .data =
         \\local twig = require("twig")
+        \\local Skeleton = require("Skeleton")
         \\local Fonts = require("templates.Fonts")
         \\local Card = twig.component("templates/Card.lsx")
         \\
-        \\return <><!DOCTYPE html>
-        \\<html>
-        \\<head><Fonts /></head>
-        \\<body><Card title="Chess"><p>Learn</p></Card></body>
-        \\</html></>
+        \\return <Skeleton title="Board"><Fonts /><Card title="Chess"><p>Learn</p></Card></Skeleton>
         ,
     });
     try tmp.dir.writeFile(io, .{
@@ -2722,7 +2753,8 @@ test "LSX components can be imported via require or twig.component and used as c
         \\local client = ...
         \\local res = client:get("/")
         \\assert(res.status == 200)
-        \\assert(res.body:find('<head><link rel="stylesheet" href="/styles/fonts.css"></head>', 1, true))
+        \\assert(res.body:find('<title>Board</title>', 1, true))
+        \\assert(res.body:find('<link rel="stylesheet" href="/styles/fonts.css">', 1, true))
         \\assert(res.body:find('<section class="card"><h2>Chess</h2><p>Learn</p></section>', 1, true))
         ,
     });

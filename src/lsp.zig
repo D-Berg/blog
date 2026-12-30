@@ -138,6 +138,7 @@ const Shared = struct {
     docs_mutex: Io.Mutex = .init,
     docs: std.StringHashMapUnmanaged(DocState) = .empty,
     has_luarc: bool = false,
+    root_path: ?[]u8 = null,
     fallback_types_dir: ?[]u8 = null,
 
     fn writeClient(self: *Shared, json_body: []const u8) !void {
@@ -171,6 +172,7 @@ const Shared = struct {
             }
         }
         self.docs.deinit(self.gpa);
+        if (self.root_path) |r| self.gpa.free(r);
         if (self.fallback_types_dir) |d| self.gpa.free(d);
     }
 };
@@ -348,7 +350,7 @@ pub fn run(io: Io, gpa: Allocator) !void {
                     const prefix = c.text[0..offset];
                     if (inOpenTagName(prefix) or inOpenTagAttrs(prefix)) {
                         var result_json: std.ArrayList(u8) = .empty;
-                        try buildMarkupCompletions(arena, &result_json, c.text, offset);
+                        try buildMarkupCompletions(io, arena, shared.root_path, &result_json, c.text, offset);
                         try sendClientResult(arena, &shared, id, result_json.items);
                         continue;
                     }
@@ -368,6 +370,10 @@ pub fn run(io: Io, gpa: Allocator) !void {
                 const ctx = try getDocPosContext(arena, &shared, params);
                 if (ctx) |c| {
                     const offset = lineColToOffset(c.text, c.line, c.col);
+                    if (try buildComponentHover(io, arena, shared.root_path, c.uri, c.text, offset)) |hover| {
+                        try sendClientResult(arena, &shared, id, hover);
+                        continue;
+                    }
                     if (inOpenTagAttrs(c.text[0..offset])) {
                         const hover = try buildAttrHover(arena, c.text, offset);
                         try sendClientResult(arena, &shared, id, hover orelse "null");
@@ -385,6 +391,15 @@ pub fn run(io: Io, gpa: Allocator) !void {
             }
         } else if (isForwardableLuaLsRequest(method)) {
             if (id_val) |id| {
+                if (std.mem.eql(u8, method, "textDocument/definition")) {
+                    if (try getDocPosContext(arena, &shared, params)) |c| {
+                        const offset = lineColToOffset(c.text, c.line, c.col);
+                        if (try buildComponentDefinition(io, arena, shared.root_path, c.uri, c.text, offset)) |loc_json| {
+                            try sendClientResult(arena, &shared, id, loc_json);
+                            continue;
+                        }
+                    }
+                }
                 if (shared.luals_in != null) {
                     try forwardToLuaLs(arena, &shared, parsed.value);
                 } else {
@@ -540,6 +555,8 @@ fn detectWorkspaceConfig(io: Io, gpa: Allocator, shared: *Shared, params: ?std.j
         return;
     }
     const root_path = root_uri["file://".len..];
+    if (shared.root_path) |old| gpa.free(old);
+    shared.root_path = gpa.dupe(u8, root_path) catch null;
 
     const luarc = std.fs.path.join(gpa, &.{ root_path, ".luarc.json" }) catch {
         if (types_dir) |d| gpa.free(d);
@@ -794,6 +811,7 @@ fn handleDocUpdate(
 }
 
 const DocPosContext = struct {
+    uri: []const u8,
     text: []u8,
     line: usize,
     col: usize,
@@ -812,6 +830,7 @@ fn getDocPosContext(arena: Allocator, shared: *Shared, params: ?std.json.ObjectM
     defer shared.docs_mutex.unlock(shared.io);
     const doc = shared.docs.get(uri) orelse return null;
     return .{
+        .uri = try arena.dupe(u8, uri),
         .text = try arena.dupe(u8, doc.text),
         .line = line,
         .col = col,
@@ -1389,11 +1408,23 @@ fn lineColToOffset(source: []const u8, target_line: usize, target_col: usize) us
     return i;
 }
 
-fn buildMarkupCompletions(arena: Allocator, out: *std.ArrayList(u8), source: []const u8, offset: usize) !void {
+fn buildMarkupCompletions(
+    io: Io,
+    arena: Allocator,
+    root_path: ?[]const u8,
+    out: *std.ArrayList(u8),
+    source: []const u8,
+    offset: usize,
+) !void {
     const prefix_slice = source[0..offset];
     try out.append(arena, '[');
     var first = true;
     if (inOpenTagName(prefix_slice)) {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try appendLocalComponents(arena, out, &first, &seen, source);
+        if (root_path) |root| {
+            try appendWorkspaceComponents(io, arena, root, out, &first, &seen);
+        }
         for (html_tags) |tag| {
             try appendCompletionItem(arena, out, &first, .{
                 .label = tag,
@@ -1402,7 +1433,6 @@ fn buildMarkupCompletions(arena: Allocator, out: *std.ArrayList(u8), source: []c
                 .doc = "",
             });
         }
-        try appendLocalComponents(arena, out, &first, source);
     } else if (inOpenTagAttrs(prefix_slice)) {
         for (attr_items) |item| try appendCompletionItem(arena, out, &first, item);
     }
@@ -1426,23 +1456,310 @@ fn buildFallbackLuaCompletions(arena: Allocator, out: *std.ArrayList(u8), prefix
     try out.append(arena, ']');
 }
 
-fn appendLocalComponents(arena: Allocator, out: *std.ArrayList(u8), first: *bool, source: []const u8) !void {
-    const needle = "local function ";
+fn appendLocalComponents(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    seen: *std.StringHashMapUnmanaged(void),
+    source: []const u8,
+) !void {
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, source, pos, needle)) |idx| {
-        const start = idx + needle.len;
-        var end = start;
-        while (end < source.len and (std.ascii.isAlphanumeric(source[end]) or source[end] == '_')) end += 1;
-        if (end > start and source[start] >= 'A' and source[start] <= 'Z') {
-            try appendCompletionItem(arena, out, first, .{
-                .label = source[start..end],
-                .kind = 7,
-                .detail = "LSX component",
-                .doc = "Custom component defined in this template.",
-            });
+    while (pos < source.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, source, pos, '\n') orelse source.len;
+        const line = std.mem.trim(u8, source[pos..line_end], " \t\r");
+        pos = if (line_end < source.len) line_end + 1 else source.len;
+
+        if (std.mem.startsWith(u8, line, "local function ")) {
+            const rest = std.mem.trimStart(u8, line["local function ".len..], " \t");
+            const end = scanIdentEnd(rest);
+            if (end > 0 and rest[0] >= 'A' and rest[0] <= 'Z') {
+                const name = rest[0..end];
+                if (!seen.contains(name)) {
+                    try seen.put(arena, name, {});
+                    try appendCompletionItem(arena, out, first, .{
+                        .label = name,
+                        .kind = 7,
+                        .detail = "LSX component",
+                        .doc = "Custom component defined in this template.",
+                    });
+                }
+            }
+        } else if (std.mem.startsWith(u8, line, "local ")) {
+            const rest = std.mem.trimStart(u8, line["local ".len..], " \t");
+            const end = scanIdentEnd(rest);
+            if (end > 0 and rest[0] >= 'A' and rest[0] <= 'Z') {
+                const after_name = std.mem.trimStart(u8, rest[end..], " \t");
+                if (std.mem.startsWith(u8, after_name, "=")) {
+                    const name = rest[0..end];
+                    if (!seen.contains(name)) {
+                        try seen.put(arena, name, {});
+                        const rhs = std.mem.trimStart(u8, after_name[1..], " \t");
+                        const doc = if (extractComponentSpec(rhs)) |spec|
+                            try std.fmt.allocPrint(arena, "LSX component loaded from `{s}`.", .{spec})
+                        else
+                            "Custom component in scope in this template.";
+                        try appendCompletionItem(arena, out, first, .{
+                            .label = name,
+                            .kind = 7,
+                            .detail = "LSX component",
+                            .doc = doc,
+                        });
+                    }
+                }
+            }
         }
-        pos = end;
     }
+}
+
+fn appendWorkspaceComponents(
+    io: Io,
+    arena: Allocator,
+    root_path: []const u8,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    seen: *std.StringHashMapUnmanaged(void),
+) !void {
+    const tpl_dir_path = try std.fs.path.join(arena, &.{ root_path, "templates" });
+    var dir = Io.Dir.cwd().openDir(io, tpl_dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".lsx")) continue;
+        const base = entry.name[0 .. entry.name.len - ".lsx".len];
+        if (base.len == 0 or base[0] < 'A' or base[0] > 'Z') continue;
+        if (scanIdentEnd(base) != base.len) continue;
+        if (seen.contains(base)) continue;
+        const duped = try arena.dupe(u8, base);
+        try seen.put(arena, duped, {});
+        const detail = try std.fmt.allocPrint(arena, "templates/{s}", .{entry.name});
+        const doc = try std.fmt.allocPrint(arena, "LSX component file (`local {s} = require(\"{s}\")`).", .{ duped, duped });
+        try appendCompletionItem(arena, out, first, .{
+            .label = duped,
+            .kind = 7,
+            .detail = detail,
+            .doc = doc,
+        });
+    }
+}
+
+fn scanIdentEnd(s: []const u8) usize {
+    var i: usize = 0;
+    while (i < s.len and (std.ascii.isAlphanumeric(s[i]) or s[i] == '_')) i += 1;
+    return i;
+}
+
+fn extractComponentSpec(rhs: []const u8) ?[]const u8 {
+    const prefixes = [_][]const u8{ "require(", "twig.component(", "twig.render(" };
+    for (prefixes) |p| {
+        if (std.mem.startsWith(u8, rhs, p)) {
+            const inner = std.mem.trimStart(u8, rhs[p.len..], " \t");
+            if (inner.len >= 2 and (inner[0] == '"' or inner[0] == '\'')) {
+                const q = inner[0];
+                if (std.mem.indexOfScalarPos(u8, inner, 1, q)) |end| {
+                    return inner[1..end];
+                }
+            }
+        }
+    }
+    return null;
+}
+
+const ResolvedTarget = union(enum) {
+    file: struct { abs_path: []const u8, rel_path: []const u8, name: ?[]const u8 },
+    local_def: struct { uri: []const u8, line: usize, col: usize, name: []const u8 },
+};
+
+fn resolveLsxFileSpec(io: Io, arena: Allocator, root_path: []const u8, spec: []const u8) ?struct { abs: []const u8, rel: []const u8 } {
+    if (spec.len == 0) return null;
+    const base = if (std.mem.endsWith(u8, spec, ".lsx")) spec[0 .. spec.len - ".lsx".len] else spec;
+    if (base.len == 0) return null;
+
+    var rel_buf: [512]u8 = undefined;
+    if (base.len + ".lsx".len >= rel_buf.len) return null;
+    for (base, 0..) |b, i| rel_buf[i] = if (b == '.') '/' else b;
+    @memcpy(rel_buf[base.len .. base.len + ".lsx".len], ".lsx");
+    const rel_slice = rel_buf[0 .. base.len + ".lsx".len];
+
+    const candidates = [_][]const u8{
+        rel_slice,
+        if (!std.mem.startsWith(u8, rel_slice, "templates/"))
+            std.fmt.allocPrint(arena, "templates/{s}", .{rel_slice}) catch ""
+        else
+            "",
+    };
+    for (candidates) |cand| {
+        if (cand.len == 0) continue;
+        const abs = std.fs.path.join(arena, &.{ root_path, cand }) catch continue;
+        if (Io.Dir.cwd().statFile(io, abs, .{}) catch null != null) {
+            const owned_rel = arena.dupe(u8, cand) catch continue;
+            return .{ .abs = abs, .rel = owned_rel };
+        }
+    }
+    return null;
+}
+
+fn componentTagAtOffset(source: []const u8, offset: usize) ?[]const u8 {
+    if (source.len == 0) return null;
+    const clamped = @min(offset, source.len - 1);
+    var start = clamped;
+    while (start > 0 and (std.ascii.isAlphanumeric(source[start - 1]) or source[start - 1] == '_')) start -= 1;
+    var end = clamped;
+    while (end < source.len and (std.ascii.isAlphanumeric(source[end]) or source[end] == '_')) end += 1;
+    if (end <= start) return null;
+    if (source[start] < 'A' or source[start] > 'Z') return null;
+
+    if (start >= 1 and source[start - 1] == '<') return source[start..end];
+    if (start >= 2 and source[start - 1] == '/' and source[start - 2] == '<') return source[start..end];
+    return null;
+}
+
+fn stringCallSpecAtOffset(source: []const u8, offset: usize) ?[]const u8 {
+    if (offset >= source.len) return null;
+    // Find enclosing single or double quoted string on the current line.
+    var line_start = offset;
+    while (line_start > 0 and source[line_start - 1] != '\n') line_start -= 1;
+    var line_end = offset;
+    while (line_end < source.len and source[line_end] != '\n') line_end += 1;
+
+    var i = line_start;
+    while (i < line_end) : (i += 1) {
+        if (source[i] == '"' or source[i] == '\'') {
+            const q = source[i];
+            const str_start = i + 1;
+            const str_end = std.mem.indexOfScalarPos(u8, source[0..line_end], str_start, q) orelse break;
+            if (offset >= i and offset <= str_end) {
+                const before = std.mem.trimEnd(u8, source[line_start..i], " \t");
+                if (std.mem.endsWith(u8, before, "require(") or
+                    std.mem.endsWith(u8, before, "twig.component(") or
+                    std.mem.endsWith(u8, before, "twig.render("))
+                {
+                    return source[str_start..str_end];
+                }
+                return null;
+            }
+            i = str_end;
+        }
+    }
+    return null;
+}
+
+fn resolveComponentTarget(
+    io: Io,
+    arena: Allocator,
+    root_path: ?[]const u8,
+    doc_uri: []const u8,
+    source: []const u8,
+    offset: usize,
+) ?ResolvedTarget {
+    if (root_path) |root| {
+        if (stringCallSpecAtOffset(source, offset)) |spec| {
+            if (resolveLsxFileSpec(io, arena, root, spec)) |found| {
+                return .{ .file = .{ .abs_path = found.abs, .rel_path = found.rel, .name = null } };
+            }
+        }
+    }
+
+    const tag = componentTagAtOffset(source, offset) orelse return null;
+
+    // Look for `local <Tag> = require(...)` / `twig.component(...)` or `local function <Tag>` in this file.
+    var pos: usize = 0;
+    var line_num: usize = 0;
+    while (pos < source.len) : (line_num += 1) {
+        const line_end = std.mem.indexOfScalarPos(u8, source, pos, '\n') orelse source.len;
+        const raw_line = source[pos..line_end];
+        const trimmed = std.mem.trimStart(u8, raw_line, " \t");
+        const indent = raw_line.len - trimmed.len;
+        const line = std.mem.trimEnd(u8, trimmed, " \t\r");
+        pos = if (line_end < source.len) line_end + 1 else source.len;
+
+        if (std.mem.startsWith(u8, line, "local function ")) {
+            const rest = std.mem.trimStart(u8, line["local function ".len..], " \t");
+            const end = scanIdentEnd(rest);
+            if (std.mem.eql(u8, rest[0..end], tag)) {
+                return .{ .local_def = .{ .uri = doc_uri, .line = line_num, .col = indent, .name = tag } };
+            }
+        } else if (std.mem.startsWith(u8, line, "local ")) {
+            const rest = std.mem.trimStart(u8, line["local ".len..], " \t");
+            const end = scanIdentEnd(rest);
+            if (std.mem.eql(u8, rest[0..end], tag)) {
+                const after_name = std.mem.trimStart(u8, rest[end..], " \t");
+                if (std.mem.startsWith(u8, after_name, "=")) {
+                    const rhs = std.mem.trimStart(u8, after_name[1..], " \t");
+                    if (root_path) |root| {
+                        if (extractComponentSpec(rhs)) |spec| {
+                            if (resolveLsxFileSpec(io, arena, root, spec)) |found| {
+                                return .{ .file = .{ .abs_path = found.abs, .rel_path = found.rel, .name = tag } };
+                            }
+                        }
+                    }
+                    return .{ .local_def = .{ .uri = doc_uri, .line = line_num, .col = indent, .name = tag } };
+                }
+            }
+        }
+    }
+
+    if (root_path) |root| {
+        if (resolveLsxFileSpec(io, arena, root, tag)) |found| {
+            return .{ .file = .{ .abs_path = found.abs, .rel_path = found.rel, .name = tag } };
+        }
+    }
+    return null;
+}
+
+fn buildComponentDefinition(
+    io: Io,
+    arena: Allocator,
+    root_path: ?[]const u8,
+    doc_uri: []const u8,
+    source: []const u8,
+    offset: usize,
+) !?[]const u8 {
+    const target = resolveComponentTarget(io, arena, root_path, doc_uri, source, offset) orelse return null;
+    var buf: std.ArrayList(u8) = .empty;
+    switch (target) {
+        .file => |f| {
+            const uri = try std.fmt.allocPrint(arena, "file://{s}", .{f.abs_path});
+            try buf.appendSlice(arena, "{\"uri\":");
+            try appendJsonString(arena, &buf, uri);
+            try buf.appendSlice(arena, ",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}");
+        },
+        .local_def => |d| {
+            try buf.appendSlice(arena, "{\"uri\":");
+            try appendJsonString(arena, &buf, d.uri);
+            try buf.print(arena, ",\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}}}}", .{
+                d.line, d.col, d.line, d.col + d.name.len,
+            });
+        },
+    }
+    return buf.items;
+}
+
+fn buildComponentHover(
+    io: Io,
+    arena: Allocator,
+    root_path: ?[]const u8,
+    doc_uri: []const u8,
+    source: []const u8,
+    offset: usize,
+) !?[]const u8 {
+    const tag = componentTagAtOffset(source, offset) orelse return null;
+    const target = resolveComponentTarget(io, arena, root_path, doc_uri, source, offset) orelse return null;
+    return switch (target) {
+        .file => |f| try formatHover(arena, .{
+            .label = tag,
+            .kind = 7,
+            .detail = try std.fmt.allocPrint(arena, "<{s} />  -- {s}", .{ tag, f.rel_path }),
+            .doc = try std.fmt.allocPrint(arena, "LSX component loaded from `{s}`.", .{f.rel_path}),
+        }),
+        .local_def => |d| try formatHover(arena, .{
+            .label = tag,
+            .kind = 7,
+            .detail = try std.fmt.allocPrint(arena, "<{s} />  -- local component (line {d})", .{ tag, d.line + 1 }),
+            .doc = "Custom LSX component defined in this template.",
+        }),
+    };
 }
 
 fn endsWithIdentifierChain(prefix: []const u8, chain: []const u8) bool {
@@ -1458,7 +1775,9 @@ fn endsWithIdentifierChain(prefix: []const u8, chain: []const u8) bool {
 fn inOpenTagName(prefix: []const u8) bool {
     var i = prefix.len;
     while (i > 0 and (std.ascii.isAlphanumeric(prefix[i - 1]) or prefix[i - 1] == '_' or prefix[i - 1] == '-')) i -= 1;
-    return i > 0 and prefix[i - 1] == '<';
+    if (i > 0 and prefix[i - 1] == '<') return true;
+    if (i > 1 and prefix[i - 1] == '/' and prefix[i - 2] == '<') return true;
+    return false;
 }
 
 fn inOpenTagAttrs(prefix: []const u8) bool {
@@ -1726,13 +2045,61 @@ test "LSP markup and fallback completions" {
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"stream\"") != null);
 
     out.clearRetainingCapacity();
-    try buildMarkupCompletions(arena, &out, "local function Card() end\nreturn <Ca", 36);
+    try buildMarkupCompletions(std.testing.io, arena, null, &out, "local function Card() end\nreturn <Ca", 36);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"Card\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"div\"") != null);
 
     out.clearRetainingCapacity();
-    try buildMarkupCompletions(arena, &out, "return <button data-", 20);
+    try buildMarkupCompletions(std.testing.io, arena, null, &out, "return <button data-", 20);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"data-on:click\"") != null);
+}
+
+test "LSP detects imported and workspace LSX components for completion, hover, and definition" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    try tmp.dir.createDirPath(io, "templates");
+    try tmp.dir.writeFile(io, .{ .sub_path = "templates/Skeleton.lsx", .data = "return <html />" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "templates/Fonts.lsx", .data = "return <link />" });
+
+    var arena_impl: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const src =
+        \\local twig = require("twig")
+        \\local Skeleton = require("Skeleton")
+        \\return <Skeleton><main /></Skeleton>
+    ;
+
+    // Completions detect both imported `local Skeleton = require(...)` and workspace `templates/Fonts.lsx`.
+    var out: std.ArrayList(u8) = .empty;
+    const open_tag_end = std.mem.indexOf(u8, src, "<Skeleton>").? + 3;
+    try buildMarkupCompletions(io, arena, root, &out, src, open_tag_end);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"Skeleton\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"Fonts\"") != null);
+
+    // Closing tag completion `</Sk` also triggers component completions.
+    out.clearRetainingCapacity();
+    const close_tag_pos = std.mem.indexOf(u8, src, "</Skeleton>").? + 4;
+    try buildMarkupCompletions(io, arena, root, &out, src, close_tag_pos);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "\"Skeleton\"") != null);
+
+    // Hover and go-to-definition on `<Skeleton>` resolve to `templates/Skeleton.lsx`.
+    const hover = (try buildComponentHover(io, arena, root, "file:///site/templates/index.lsx", src, open_tag_end)).?;
+    try std.testing.expect(std.mem.indexOf(u8, hover, "templates/Skeleton.lsx") != null);
+
+    const def_tag = (try buildComponentDefinition(io, arena, root, "file:///site/templates/index.lsx", src, open_tag_end)).?;
+    try std.testing.expect(std.mem.indexOf(u8, def_tag, "/templates/Skeleton.lsx") != null);
+
+    // Go-to-definition on `require("Skeleton")` also jumps to `templates/Skeleton.lsx`.
+    const req_pos = std.mem.indexOf(u8, src, "\"Skeleton\"").? + 2;
+    const def_req = (try buildComponentDefinition(io, arena, root, "file:///site/templates/index.lsx", src, req_pos)).?;
+    try std.testing.expect(std.mem.indexOf(u8, def_req, "/templates/Skeleton.lsx") != null);
 }
 
 test "LSP filters trailing-space diagnostics from projected LSX virtual buffers" {

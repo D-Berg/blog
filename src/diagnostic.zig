@@ -118,7 +118,7 @@ pub fn formatPlain(allocator: Allocator, raw_message: []const u8, options: Optio
                 try writeSpaces(w, gutter);
                 try w.writeAll(" |\n");
             }
-            try writeFooterNotes(w, gutter, options.note, frames.items);
+            try writeFooterNotes(w, gutter, &.{}, options.note, frames.items);
         }
         return out.toOwnedSlice();
     }
@@ -129,8 +129,10 @@ pub fn formatPlain(allocator: Allocator, raw_message: []const u8, options: Optio
 
     var loc: ?Location = parseLuaLocation(first_line);
     const title_first = if (loc) |l| l.rest else first_line;
-    if (loc == null) {
-        loc = firstUserFrameLocation(frames.items);
+    if (loc == null or isInternalLocation(loc.?.file)) {
+        if (firstUserFrameLocation(frames.items)) |user_loc| {
+            loc = user_loc;
+        }
     }
 
     const display_title = if (title_first.len != 0) title_first else "unknown error";
@@ -138,12 +140,18 @@ pub fn formatPlain(allocator: Allocator, raw_message: []const u8, options: Optio
     try writeSanitizedLine(w, display_title, false);
     try w.writeByte('\n');
 
+    var help_lines: std.ArrayList([]const u8) = .empty;
+    defer help_lines.deinit(allocator);
     if (extra_body.len > 0) {
         var extra_it = std.mem.splitScalar(u8, extra_body, '\n');
         while (extra_it.next()) |raw_extra| {
             const extra = std.mem.trimEnd(u8, raw_extra, "\r");
-            try writeSanitizedLine(w, extra, true);
-            try w.writeByte('\n');
+            if (std.mem.startsWith(u8, extra, "help: ")) {
+                try help_lines.append(allocator, extra["help: ".len..]);
+            } else {
+                try writeSanitizedLine(w, extra, true);
+                try w.writeByte('\n');
+            }
         }
     }
 
@@ -184,12 +192,12 @@ pub fn formatPlain(allocator: Allocator, raw_message: []const u8, options: Optio
         }
     }
 
-    if (options.note != null or frames.items.len > 0) {
+    if (help_lines.items.len > 0 or options.note != null or frames.items.len > 0) {
         if (has_snippet) {
             try writeSpaces(w, gutter);
             try w.writeAll(" |\n");
         }
-        try writeFooterNotes(w, gutter, options.note, frames.items);
+        try writeFooterNotes(w, gutter, help_lines.items, options.note, frames.items);
     }
 
     return out.toOwnedSlice();
@@ -426,9 +434,16 @@ fn applyTerminalStyle(t: Io.Terminal, style: Style) void {
 fn writeFooterNotes(
     w: *Io.Writer,
     gutter: usize,
+    helps: []const []const u8,
     note: ?[]const u8,
     frames: []const []const u8,
 ) Io.Writer.Error!void {
+    for (helps) |help| {
+        try writeSpaces(w, gutter);
+        try w.writeAll(" = help: ");
+        try writeSanitizedLine(w, help, false);
+        try w.writeByte('\n');
+    }
     if (note) |n| {
         try writeSpaces(w, gutter);
         try w.writeAll(" = note: ");
@@ -555,11 +570,18 @@ fn parseLuaLocation(line: []const u8) ?Location {
     return null;
 }
 
+fn isInternalLocation(file: []const u8) bool {
+    return std.mem.eql(u8, file, "[C]") or
+        std.mem.eql(u8, file, "twig.lua") or
+        std.mem.eql(u8, file, "@twig.lua") or
+        std.mem.startsWith(u8, file, "twig/") or
+        std.mem.startsWith(u8, file, "@twig/");
+}
+
 fn firstUserFrameLocation(frames: []const []const u8) ?Location {
     for (frames) |frame| {
         const loc = parseLuaLocation(frame) orelse continue;
-        if (std.mem.eql(u8, loc.file, "[C]")) continue;
-        if (std.mem.startsWith(u8, loc.file, "twig/") or std.mem.startsWith(u8, loc.file, "@twig/")) continue;
+        if (isInternalLocation(loc.file)) continue;
         return loc;
     }
     return null;
@@ -830,4 +852,43 @@ test "writeHtml escapes HTML while highlighting Rust diagnostic tokens" {
     try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"d-gutter\"> --&gt;</span> ./templates/index.lsx:8:1") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "&lt;/head&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "</head>") == null);
+}
+
+test "blames first user frame when Lua error originates in internal twig helper and renders help footer" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "templates");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/instructor.lsx",
+        .data =
+        \\local twig = require("twig")
+        \\return <a href={twig.url_for("index")}>Start</a>
+        \\
+        ,
+    });
+
+    const site_path = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer std.testing.allocator.free(site_path);
+
+    const raw = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "twig/web.lua:33: unknown route name `index`\nhelp: registered route names: `home`\nstack traceback:\n\t[C]: in upvalue 'pattern_for'\n\ttwig/web.lua:33: in field 'url_for'\n\t{s}/templates/instructor.lsx:2: in function <{s}/templates/instructor.lsx:1>",
+        .{ site_path, site_path },
+    );
+    defer std.testing.allocator.free(raw);
+
+    const plain = try formatPlain(std.testing.allocator, raw, .{
+        .level = .err,
+        .note = "while handling `GET /instructor`",
+        .source = .{ .io = io, .site_path = site_path },
+    });
+    defer std.testing.allocator.free(plain);
+
+    try std.testing.expect(std.mem.indexOf(u8, plain, "error: unknown route name `index`\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "--> ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "templates/instructor.lsx:2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "2 | return <a href={twig.url_for(\"index\")}>Start</a>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "  = help: registered route names: `home`\n") != null);
 }

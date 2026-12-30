@@ -30,7 +30,13 @@ end
 
 function M.url_builder(pattern_for)
     return function(name, params, query)
-        local pattern = pattern_for(name)
+        if type(name) ~= "string" then
+            error("expected a string route name in `twig.url_for(name, ...)`", 2)
+        end
+        local pattern, err = pattern_for(name)
+        if not pattern then
+            error(err, 2)
+        end
         params = params == nil and {} or params
         assert(type(params) == "table", "expected a table of route parameters")
         local path, used = {}, {}

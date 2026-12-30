@@ -2031,9 +2031,46 @@ fn twig_route_pattern(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
     const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch unreachable;
     lua.checkType(1, .string);
-    const pattern = ctx.router.named.get(lua.toLString(1)) orelse lua.Lerror("unknown route name", .{});
-    _ = lua.pushLString(pattern);
-    return 1;
+    const name = lua.toLString(1);
+    if (ctx.router.named.get(name)) |pattern| {
+        _ = lua.pushLString(pattern);
+        return 1;
+    }
+
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const display_name = if (name.len > 64) name[0..64] else name;
+    w.print("unknown route name `{s}{s}`\nhelp: ", .{ display_name, if (name.len > 64) "..." else "" }) catch {};
+    if (ctx.router.named.count() == 0) {
+        w.writeAll("no named routes are registered; pass a name as the 3rd argument, e.g. `twig.get(\"/\", handler, \"home\")`") catch {};
+    } else {
+        w.writeAll("registered route names: ") catch {};
+        var names: [32][]const u8 = undefined;
+        var n: usize = 0;
+        var it = ctx.router.named.keyIterator();
+        while (it.next()) |key| {
+            if (n < names.len) {
+                names[n] = key.*;
+                n += 1;
+            }
+        }
+        std.mem.sort([]const u8, names[0..n], {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        for (names[0..n], 0..) |route_name, i| {
+            if (i > 0) w.writeAll(", ") catch break;
+            w.print("`{s}`", .{route_name}) catch break;
+        }
+        if (ctx.router.named.count() > n) {
+            w.print(" (+{d} more)", .{ctx.router.named.count() - n}) catch {};
+        }
+    }
+
+    lua.pushNil();
+    _ = lua.pushLString(w.buffered());
+    return 2;
 }
 
 fn twig_error_handler(s: ?*zlua.LuaState) callconv(.c) c_int {

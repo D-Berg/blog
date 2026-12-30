@@ -59,6 +59,7 @@ const Site = struct {
     datastar_inspector: ?[]const u8 = null,
     color: bool = false,
     revision: Watcher.Revision = .init(0),
+    shutdown: Io.Event = .unset,
     streams: StreamBudget = .{},
     reload_streams: StreamBudget = .{},
 
@@ -296,6 +297,7 @@ pub fn listen(
     log.info("listening on http://{f}", .{address});
     const event = try pool.events.getOne(io);
     log.info("shutting down", .{});
+    site.shutdown.set(io);
     accept_loop.cancel(io);
     tcp_server.deinit(io);
     listener_open = false;
@@ -1198,7 +1200,7 @@ fn dispatch(
             return .{ .status = .service_unavailable };
         }
         defer _ = site.streams.active.fetchSub(1, .monotonic);
-        try respondDatastarStream(io, worker.active.ctx.gpa, site.path, req, lua);
+        try respondDatastarStream(io, worker.active.ctx.gpa, site.path, &site.shutdown, req, lua);
         return .{ .status = .ok, .close = true };
     }
 
@@ -1320,7 +1322,8 @@ fn injectLiveReload(arena: Allocator, response: http.Response) ![]const u8 {
     return response.body;
 }
 
-fn respondLiveReload(io: Io, req: *std.http.Server.Request, site: *const Site) Io.Cancelable!void {
+fn respondLiveReload(io: Io, req: *std.http.Server.Request, site: *Site) Io.Cancelable!void {
+    if (site.shutdown.isSet()) return;
     var buffer: [512]u8 = undefined;
     var body = req.respondStreaming(&buffer, .{ .respond_options = .{
         .keep_alive = false,
@@ -1334,8 +1337,12 @@ fn respondLiveReload(io: Io, req: *std.http.Server.Request, site: *const Site) I
     body.writer.flush() catch return;
     body.flush() catch return;
 
-    while (true) {
-        try io.sleep(.fromMilliseconds(150), .awake);
+    while (!site.shutdown.isSet()) {
+        site.shutdown.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(150), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return error.Canceled,
+        };
+        if (site.shutdown.isSet()) break;
         const next = site.revision.load(.acquire);
         if (next != current) {
             current = next;
@@ -1476,9 +1483,11 @@ const stream_headers = [_]std.http.Header{
 
 const DatastarStream = struct {
     io: Io,
+    shutdown: *Io.Event,
     body: *std.http.BodyWriter,
     disconnected: bool = false,
     canceled: bool = false,
+    shutting_down: bool = false,
 
     fn patch(self: *DatastarStream, html: []const u8) Io.Writer.Error!void {
         try writeDatastarPatch(&self.body.writer, html);
@@ -1511,7 +1520,15 @@ test "Datastar patches frame every line as event data" {
     );
 }
 
-fn respondDatastarStream(io: Io, gpa: Allocator, site_path: []const u8, req: *std.http.Server.Request, lua: *const zlua.State) Io.Cancelable!void {
+fn respondDatastarStream(
+    io: Io,
+    gpa: Allocator,
+    site_path: []const u8,
+    shutdown: *Io.Event,
+    req: *std.http.Server.Request,
+    lua: *const zlua.State,
+) Io.Cancelable!void {
+    if (shutdown.isSet()) return;
     var buffer: [4096]u8 = undefined;
     var body = req.respondStreaming(&buffer, .{ .respond_options = .{
         .keep_alive = false,
@@ -1519,7 +1536,7 @@ fn respondDatastarStream(io: Io, gpa: Allocator, site_path: []const u8, req: *st
     } }) catch return;
     body.flush() catch return;
 
-    var stream: DatastarStream = .{ .io = io, .body = &body };
+    var stream: DatastarStream = .{ .io = io, .shutdown = shutdown, .body = &body };
     const callback = lua.getTop();
     const slot = lua.newUserdata(?*DatastarStream);
     slot.* = &stream;
@@ -1533,7 +1550,7 @@ fn respondDatastarStream(io: Io, gpa: Allocator, site_path: []const u8, req: *st
     lua.pushValue(slot_index);
     lua.pushCClosure(datastarPatch, 1);
     lua.pcall(1, 0, 0) catch {
-        if (!stream.canceled and !stream.disconnected)
+        if (!stream.canceled and !stream.disconnected and !stream.shutting_down)
             diagnostic.report(gpa, luaErrorMessage(lua), .{
                 .level = .warn,
                 .note = "in Datastar stream",
@@ -1541,7 +1558,7 @@ fn respondDatastarStream(io: Io, gpa: Allocator, site_path: []const u8, req: *st
             });
     };
     if (stream.canceled) return error.Canceled;
-    if (stream.disconnected) return;
+    if (stream.disconnected or stream.shutting_down) return;
     body.end() catch {};
 }
 
@@ -1549,15 +1566,27 @@ fn datastarPatch(s: ?*zlua.LuaState) callconv(.c) c_int {
     const lua: zlua.State = .{ .inner = s.? };
     const slot = lua.toUserdataT(?*DatastarStream, lua.upvalueIndex(1)) catch unreachable;
     const stream = slot.* orelse lua.Lerror("Datastar stream is closed", .{});
-    if (stream.disconnected or stream.canceled) lua.Lerror("Datastar stream is closed", .{});
+    if (stream.disconnected or stream.canceled or stream.shutting_down or stream.shutdown.isSet()) {
+        if (stream.shutdown.isSet()) stream.shutting_down = true;
+        lua.Lerror("Datastar stream is closed", .{});
+    }
     const html = lua.checkLString(1);
     if (lua.getTop() >= 2) {
         const delay = lua.checkInteger(2);
         if (delay < 0) lua.Lerror("Datastar patch delay must be nonnegative", .{});
-        stream.io.sleep(.fromMilliseconds(delay), .awake) catch {
-            stream.canceled = true;
-            lua.Lerror("Datastar stream canceled", .{});
-        };
+        if (delay > 0) {
+            stream.shutdown.waitTimeout(stream.io, .{ .duration = .{ .raw = .fromMilliseconds(delay), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => {
+                    stream.canceled = true;
+                    lua.Lerror("Datastar stream canceled", .{});
+                },
+            };
+            if (stream.shutdown.isSet()) {
+                stream.shutting_down = true;
+                lua.Lerror("Datastar stream is closed", .{});
+            }
+        }
     }
     stream.patch(html) catch {
         stream.disconnected = true;

@@ -952,7 +952,7 @@ return <><!DOCTYPE html>
                             "Boolean attributes work both bare (`<button disabled>`) and dynamically (`aria-current={ active and \"page\" or false }`). Setting an attribute to `true` emits the attribute name alone; `false` or `nil` omits it.",
                             "The `class` attribute also accepts an array of strings, joined with spaces: `class={ { \"tab\", \"active\" } }`.",
                             "Dashed and namespaced attribute names such as `aria-label` and `data-on:click` are supported.",
-                            "HTML comments (`<!-- ... -->`) are stripped from the rendered output. Standard HTML void elements (`meta`, `link`, `img`, `input`, `br`, `hr`, etc.) omit closing tags when empty.",
+                            "HTML comments (`<!-- ... -->`) are stripped from the rendered output. Standard HTML void elements (`meta`, `link`, `img`, `input`, `br`, `hr`, etc.) do not require a self-closing `/>` and omit closing tags in rendered output.",
                         },
                     },
                 },

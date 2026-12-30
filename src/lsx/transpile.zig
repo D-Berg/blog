@@ -905,7 +905,8 @@ pub const Transpiler = struct {
             }
             try self.emitAttrsTable(attrs.items, custom);
 
-            var has_children = true;
+            const is_void = !custom and void_tags.has(tag_name);
+            var has_children = !is_void;
             if (std.mem.eql(u8, try self.peekToken(), "/")) {
                 _ = try self.nextToken();
                 has_children = false;
@@ -929,7 +930,7 @@ pub const Transpiler = struct {
         try self.expect("!");
         const special_start = self.cur;
         const special = try self.expectName();
-        if (!std.mem.eql(u8, special, "DOCTYPE")) {
+        if (!std.ascii.eqlIgnoreCase(special, "DOCTYPE")) {
             return self.setDiag(
                 open_start,
                 (special_start + special.len) - open_start,
@@ -941,7 +942,7 @@ pub const Transpiler = struct {
         }
         const doc_start = self.cur;
         const doctype = try self.expectName();
-        if (!std.mem.eql(u8, doctype, "html")) {
+        if (!std.ascii.eqlIgnoreCase(doctype, "html")) {
             return self.setDiag(
                 doc_start,
                 doctype.len,
@@ -1287,7 +1288,9 @@ pub const Transpiler = struct {
         defer freeTagAttrs(self.allocator, &attrs);
         try self.parseTagAttrs(&attrs);
 
-        var has_children = true;
+        const custom = tag_name.len > 0 and tag_name[0] >= 'A' and tag_name[0] <= 'Z';
+        const is_void = !custom and void_tags.has(tag_name);
+        var has_children = !is_void;
         if (std.mem.eql(u8, try self.peekToken(), "/")) {
             _ = try self.nextToken();
             has_children = false;
@@ -1295,7 +1298,6 @@ pub const Transpiler = struct {
         try self.expectRaw(">");
         self.unwindWhitespace();
 
-        const custom = tag_name.len > 0 and tag_name[0] >= 'A' and tag_name[0] <= 'Z';
         const is_raw_tag = std.ascii.eqlIgnoreCase(tag_name, "script") or std.ascii.eqlIgnoreCase(tag_name, "style");
 
         var static_open: std.ArrayList(u8) = .empty;
@@ -1813,4 +1815,102 @@ test "folded LSX output matches standard output byte-for-byte and preserves scri
     try std.testing.expectError(zlua.Error.Run, lua.pcall(1, 1, 0));
     try std.testing.expect(std.mem.indexOf(u8, lua.toLString(-1), "err.lsx:4:") != null);
     lua.pop(1);
+}
+
+test "HTML5 void elements work without self-closing slash while custom components keep children" {
+    const zlua = @import("zlua");
+    const lua_render = @import("lua_render.zig");
+
+    var lua: zlua.State = .{ .gpa = std.testing.allocator };
+    try lua.new(0);
+    defer lua.close();
+    lua.openLibs();
+    var state = lua_render.RenderState.init(std.testing.allocator);
+    defer state.deinit();
+    const render_ref = lua_render.install(&lua, &state);
+
+    const src =
+        \\local props = ...
+        \\local function Link(atts, children)
+        \\    return <a href={atts.href}>{children}</a>
+        \\end
+        \\return <><!doctype html>
+        \\<html>
+        \\<head>
+        \\<meta charset="utf-8">
+        \\<meta name="viewport" content="width=device-width, initial-scale=1.0">
+        \\<link rel="stylesheet" href="style.css">
+        \\</head>
+        \\<body>
+        \\<img src={props.img} alt="board">
+        \\<br><hr>
+        \\<input type="text" name="q" value="chess">
+        \\<Link href="/learn">Start</Link>
+        \\</body>
+        \\</html></>
+    ;
+
+    _ = lua.getGlobal("bhp");
+    _ = lua.getField(-1, "_sources");
+    _ = lua.pushLString(src);
+    lua.setField(-2, "void.lsx");
+    lua.pop(2);
+
+    try lua.loadBuffer("return { img = 'images/chess-board.jpg' }", "@props");
+    try lua.pcall(0, 1, 0);
+    const props_idx = lua.getTop();
+
+    const expected =
+        \\<!DOCTYPE html><html>
+        \\<head>
+        \\<meta charset="utf-8">
+        \\<meta name="viewport" content="width=device-width, initial-scale=1.0">
+        \\<link rel="stylesheet" href="style.css">
+        \\</head>
+        \\<body>
+        \\<img src="images/chess-board.jpg" alt="board">
+        \\<br><hr>
+        \\<input type="text" name="q" value="chess">
+        \\<a href="/learn">Start</a>
+        \\</body>
+        \\</html>
+    ;
+
+    // Standard mode (Lua table attribute order is unspecified for multi-attr tags)
+    const std_gen = try transpileLSX(std.testing.allocator, src, "void.lsx");
+    defer std.testing.allocator.free(std_gen);
+    _ = lua.rawGetI(zlua.REGISTRYINDEX, render_ref);
+    try lua.loadBuffer(std_gen, "@void.lsx");
+    lua.pushValue(props_idx);
+    try lua.pcall(1, 1, 0);
+    try lua.pcall(1, 1, 0);
+    const std_out = try std.testing.allocator.dupe(u8, lua.toLString(-1));
+    defer std.testing.allocator.free(std_out);
+    lua.pop(1);
+    try std.testing.expectEqual(expected.len, std_out.len);
+    try std.testing.expect(std.mem.indexOf(u8, std_out, "<meta charset=\"utf-8\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std_out, "</meta>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, std_out, "</img>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, std_out, "<br><hr>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std_out, "<a href=\"/learn\">Start</a>") != null);
+
+    // Folded mode (static void tags preserve authored attribute order)
+    const folded_gen = try transpileLSXWithOptions(std.testing.allocator, src, "void.lsx", .{ .fold_static = true });
+    defer std.testing.allocator.free(folded_gen);
+    _ = lua.rawGetI(zlua.REGISTRYINDEX, render_ref);
+    try lua.loadBuffer(folded_gen, "@void.lsx");
+    try lua.pcall(0, 1, 0);
+    lua.pushValue(props_idx);
+    try lua.pcall(1, 1, 0);
+    try lua.pcall(1, 1, 0);
+    const folded_out = lua.toLString(-1);
+    try std.testing.expectEqual(expected.len, folded_out.len);
+    try std.testing.expect(std.mem.indexOf(u8, folded_out, "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, folded_out, "<link rel=\"stylesheet\" href=\"style.css\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, folded_out, "<input type=\"text\" name=\"q\" value=\"chess\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, folded_out, "src=\"images/chess-board.jpg\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, folded_out, "alt=\"board\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, folded_out, "<br><hr>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, folded_out, "<a href=\"/learn\">Start</a>") != null);
+    lua.pop(2);
 }

@@ -469,6 +469,11 @@ function twig.render(path, props) end
 ---@return fun(props?: table, children?: any): any component
 function twig.component(path) end
 
+---Read and cache a file (CSS, JS, SVG, HTML) resolved relative to the calling file (or site root) as trusted raw content for inlining in LSX.
+---@param path string
+---@return Twig.RawHtml
+function twig.embed(path) end
+
 ---Mark trusted HTML for insertion as an LSX child.
 ---@param html string
 ---@return Twig.RawHtml

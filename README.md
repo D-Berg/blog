@@ -18,7 +18,7 @@ zig build run -- --debug my-site
 
 ## Lua and LSX editor support
 
-Open the repository root in an editor configured for LuaLS. The root `.luarc.json` loads the Twig definitions so `require("twig")` resolves in Lua files and route handlers get request and response types. Run `twig lsp` as an editor language server for `.lsx` files to get LSX syntax diagnostics, completions for `twig.*`, HTML tags, and Datastar attributes, and LuaLS forwarding.
+Open the repository root in an editor configured for LuaLS. The root `.luarc.json` loads the Twig definitions so `require("twig")` resolves in Lua files and route handlers get request and response types. Run `twig lsp` as an editor language server for `.lsx` files to get LSX syntax diagnostics, completions and hover docs for `twig.*`, HTML5 tags (with MDN links), Datastar attributes, and local/workspace LSX components, go-to-definition on components and `require` / `twig.component` / `twig.render` / `twig.embed` paths, and LuaLS forwarding.
 
 For a site in a separate workspace, `twig lsp` and `twig init` automatically keep `~/.cache/twig/lsp-types` synced with the embedded definitions so individual repos don't need a committed `types/twig.d.lua`. You can also export them manually with `twig types > types/twig.d.lua`. Twig provides the actual module when it runs the site.
 
@@ -124,11 +124,42 @@ Use `twig.json.encode(value)` when you only need JSON text. `twig.json.null` is 
 
 Files and nested directories inside the site's `static` directory are routed automatically at `/` (for example, `static/style.css` at `/style.css` and `static/images/logo.png` at `/images/logo.png`), skipping hidden paths and symlinks; explicit routes in `main.lua` take precedence. You can also call `twig.static("/assets", "static")` to serve any site-relative directory under a custom URL prefix. Twig streams regular files and returns an ETag. Requests with a matching `If-None-Match` receive `304 Not Modified`. Paths inside a static directory cannot traverse symlinks.
 
-## LSX interpolation
+## LSX templates, components, and `twig.embed`
 
-LSX escapes interpolated strings in text and quoted HTML attributes. Pass trusted markup to `twig.raw(html)` when you want to insert it as a child, including markup returned by another `twig.render` call. Use trusted values for executable attributes, script and style content, and URL schemes.
+LSX escapes interpolated strings in text and dynamic HTML attributes. Standard HTML5 void elements (`<meta>`, `<link>`, `<img>`, `<input>`, `<br>`, `<hr>`, etc.) do not require a trailing `/>`. Pass trusted markup to `twig.raw(html)` when you want to insert an HTML string without escaping, such as output from a nested `twig.render` call or `twig.datastar.script()`.
 
-Twig keeps up to 256 compiled templates per Lua state. A site reload clears that state's cache automatically when files change.
+Reusable components can be defined inline as capitalized functions (`local function Card(props, children) ... end`) or in their own `.lsx` files and imported with `require("Layout")` (which resolves `Layout.lsx` or `templates/Layout.lsx`) or `twig.component("templates/Layout.lsx")`. Use `twig.embed(path)` to inline local CSS, JS, SVG, or HTML files (resolved relative to the calling file, cached per reload, and returned as `Twig.RawHtml`):
+
+```lua
+-- templates/Layout.lsx
+local twig = require("twig")
+local props, children = ...
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{ props.title }</title>
+    <style>{ twig.embed("fonts.css") }</style>
+</head>
+<body>
+    <main>{ children }</main>
+</body>
+</html>
+</>
+```
+
+```lua
+-- templates/index.lsx
+local Layout = require("Layout")
+
+return <Layout title="Home">
+    <h1>Welcome</h1>
+    <img src="/images/hero.jpg" alt="Hero">
+</Layout>
+```
+
+Twig keeps up to 256 compiled templates and 256 embedded files per Lua state. A site reload clears both caches automatically when any file changes.
 
 ## Debug request errors
 

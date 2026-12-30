@@ -50,10 +50,10 @@ pub fn detectContentType(filename: []const u8, opening_bytes: []const u8) []cons
     if (endsWithIgnoreCase(filename, ".woff2")) return "font/woff2";
 
     // Minimal content sniffing fallback for dynamic responses without an extension.
-    if (std.mem.startsWith(u8, opening_bytes, "<!doctype html") or
-        std.mem.startsWith(u8, opening_bytes, "<!DOCTYPE html") or
-        std.mem.startsWith(u8, opening_bytes, "<html")) return "text/html; charset=utf-8";
-    if (std.mem.startsWith(u8, opening_bytes, "<svg")) return "image/svg+xml";
+    const trimmed = std.mem.trimStart(u8, opening_bytes, " \t\r\n");
+    if (std.ascii.startsWithIgnoreCase(trimmed, "<!doctype html") or
+        std.ascii.startsWithIgnoreCase(trimmed, "<html")) return "text/html; charset=utf-8";
+    if (std.ascii.startsWithIgnoreCase(trimmed, "<svg")) return "image/svg+xml";
     return "application/octet-stream";
 }
 
@@ -154,6 +154,9 @@ test "content type by extension" {
     try std.testing.expectEqualStrings("image/jpeg", detectContentType("ridgeline.jpg", ""));
     try std.testing.expectEqualStrings("text/plain; charset=utf-8", detectContentType("notes.txt", "<html>"));
     try std.testing.expectEqualStrings("application/json", detectContentType("data.JSON", ""));
+    try std.testing.expectEqualStrings("text/html; charset=utf-8", detectContentType("", "\n  <!DOCTYPE html>\n<html>"));
+    try std.testing.expectEqualStrings("text/html; charset=utf-8", detectContentType("", "\r\n<html lang=\"en\">"));
+    try std.testing.expectEqualStrings("image/svg+xml", detectContentType("", "  <svg></svg>"));
 }
 
 test "resolve index path and reject traversal" {

@@ -1622,6 +1622,7 @@ const LuaContext = struct {
     before_hooks: std.ArrayListUnmanaged(zlua.Idx) = .empty,
     after_hooks: std.ArrayListUnmanaged(zlua.Idx) = .empty,
     templates: std.StringHashMapUnmanaged(zlua.Idx) = .empty,
+    embeds: std.StringHashMapUnmanaged(zlua.Idx) = .empty,
 
     fn deinit(self: *LuaContext) void {
         {
@@ -1633,6 +1634,15 @@ const LuaContext = struct {
             }
         }
         self.templates.deinit(self.gpa);
+        {
+            self.embeds.lockPointers();
+            defer self.embeds.unlockPointers();
+            var embeds = self.embeds.iterator();
+            while (embeds.next()) |entry| {
+                self.gpa.free(entry.key_ptr.*);
+            }
+        }
+        self.embeds.deinit(self.gpa);
         self.before_hooks.deinit(self.gpa);
         self.after_hooks.deinit(self.gpa);
         self.render_state.deinit();
@@ -1792,6 +1802,13 @@ fn luaopen_twig(s: ?*zlua.LuaState) callconv(.c) c_int {
 
     _ = lua.getGlobal("bhp");
     _ = lua.getField(-1, "raw");
+    lua.pushLightUserdata(ctx);
+    lua.pushValue(-2); // upvalue 2: bhp.raw
+    _ = lua.getGlobal("debug");
+    _ = lua.getField(-1, "getinfo");
+    lua.remove(-2); // upvalue 3: debug.getinfo
+    lua.pushCClosure(twig_embed, 3);
+    lua.setField(twig, "embed");
     lua.setField(twig, "raw");
     _ = lua.getField(-1, "escape");
     lua.setField(twig, "escape");
@@ -2211,6 +2228,192 @@ fn twig_render_lsx(s: ?*zlua.LuaState) callconv(.c) c_int {
     // Raise the Lua error after renderLsx has released its temporary allocations.
     renderLsx(&lua, ctx, relative) catch lua.@"error"();
     return 1;
+}
+
+fn twig_embed(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    const ctx = lua.toUserdataT(LuaContext, lua.upvalueIndex(1)) catch {
+        lua.Lerror("invalid embed context", .{});
+    };
+    const raw_path = lua.checkString(1);
+    embedFile(&lua, ctx, raw_path) catch {
+        const msg = lua.checkString(-1);
+        lua.Lerror("%s", .{msg.ptr});
+    };
+    return 1;
+}
+
+fn getCallerRelativePath(lua: *const zlua.State, ctx: *const LuaContext, out_buf: []u8) []const u8 {
+    lua.pushValue(lua.upvalueIndex(3)); // debug.getinfo
+    lua.pushInteger(2); // caller of twig.embed
+    _ = lua.pushString("S");
+    lua.pcall(2, 1, 0) catch {
+        lua.pop(1);
+        return "";
+    };
+    defer lua.pop(1);
+    if (lua.typeOf(-1) != .table) return "";
+    if (lua.getField(-1, "source") != .string) {
+        lua.pop(1);
+        return "";
+    }
+    defer lua.pop(1);
+    const raw = lua.toLString(-1);
+    if (raw.len == 0 or raw[0] != '@') return "";
+    var file = raw[1..];
+
+    var site = ctx.site_path;
+    while (site.len > 1 and site[site.len - 1] == '/') site = site[0 .. site.len - 1];
+
+    if (std.mem.eql(u8, site, ".")) {
+        if (std.mem.startsWith(u8, file, "./")) file = file[2..];
+    } else if (std.mem.startsWith(u8, file, site) and file.len > site.len and file[site.len] == '/') {
+        file = file[site.len + 1 ..];
+    } else if (std.mem.startsWith(u8, site, "./")) {
+        const trimmed = site[2..];
+        if (std.mem.startsWith(u8, file, trimmed) and file.len > trimmed.len and file[trimmed.len] == '/') {
+            file = file[trimmed.len + 1 ..];
+        }
+    }
+
+    if (file.len == 0 or file.len > out_buf.len) return "";
+    for (file, 0..) |b, i| out_buf[i] = if (b == '\\') '/' else b;
+    return out_buf[0..file.len];
+}
+
+fn normalizeSiteRelativePath(out_buf: []u8, base_dir: []const u8, rel_path: []const u8) error{InvalidPath}![:0]const u8 {
+    if (rel_path.len == 0 or std.mem.indexOfAny(u8, rel_path, "\\\x00") != null) return error.InvalidPath;
+
+    var segs: [128][]const u8 = undefined;
+    var depth: usize = 0;
+
+    if (rel_path[0] != '/' and base_dir.len > 0) {
+        var base_it = std.mem.tokenizeScalar(u8, base_dir, '/');
+        while (base_it.next()) |seg| {
+            if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+            if (depth >= segs.len) return error.InvalidPath;
+            segs[depth] = seg;
+            depth += 1;
+        }
+    }
+
+    var it = std.mem.splitScalar(u8, rel_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (depth == 0) return error.InvalidPath;
+            depth -= 1;
+            continue;
+        }
+        if (depth >= segs.len) return error.InvalidPath;
+        segs[depth] = seg;
+        depth += 1;
+    }
+    if (depth == 0) return error.InvalidPath;
+
+    var len: usize = 0;
+    for (segs[0..depth], 0..) |seg, i| {
+        if (i > 0) {
+            if (len + 1 >= out_buf.len) return error.InvalidPath;
+            out_buf[len] = '/';
+            len += 1;
+        }
+        if (len + seg.len >= out_buf.len) return error.InvalidPath;
+        @memcpy(out_buf[len .. len + seg.len], seg);
+        len += seg.len;
+    }
+    out_buf[len] = 0;
+    const result: [:0]const u8 = out_buf[0..len :0];
+    if (!stdlib.isSafeRelativePath(result)) return error.InvalidPath;
+    return result;
+}
+
+fn embedFile(lua: *const zlua.State, ctx: *LuaContext, raw_path: [:0]const u8) error{EmbedFailed}!void {
+    var caller_buf: [512]u8 = undefined;
+    const caller_file = getCallerRelativePath(lua, ctx, &caller_buf);
+    const caller_dir: []const u8 = if (std.mem.lastIndexOfScalar(u8, caller_file, '/')) |slash|
+        caller_file[0..slash]
+    else
+        "";
+
+    var primary_buf: [512]u8 = undefined;
+    const primary = normalizeSiteRelativePath(&primary_buf, caller_dir, raw_path) catch {
+        _ = lua.pushfString("invalid embed path `%s` (must stay inside the site directory)", .{raw_path.ptr});
+        return error.EmbedFailed;
+    };
+
+    var fallback_buf: [512]u8 = undefined;
+    const fallback: ?[:0]const u8 = if (caller_dir.len > 0 and raw_path[0] != '/' and raw_path[0] != '.')
+        normalizeSiteRelativePath(&fallback_buf, "", raw_path) catch null
+    else
+        null;
+
+    if (ctx.embeds.get(primary)) |raw_ref| {
+        _ = lua.rawGetI(zlua.REGISTRYINDEX, raw_ref);
+        return;
+    }
+    if (fallback) |fb| {
+        if (!std.mem.eql(u8, fb, primary)) {
+            if (ctx.embeds.get(fb)) |raw_ref| {
+                _ = lua.rawGetI(zlua.REGISTRYINDEX, raw_ref);
+                return;
+            }
+        }
+    }
+
+    var resolved: [:0]const u8 = primary;
+    const file = stdlib.openSafeSiteFile(ctx.io, ctx.site_path, primary) catch |err| blk: {
+        if (err == error.Canceled) ctx.io.recancel();
+        if (err == error.FileNotFound) {
+            if (fallback) |fb| {
+                if (!std.mem.eql(u8, fb, primary)) {
+                    if (stdlib.openSafeSiteFile(ctx.io, ctx.site_path, fb)) |fb_file| {
+                        resolved = fb;
+                        break :blk fb_file;
+                    } else |fb_err| {
+                        if (fb_err == error.Canceled) ctx.io.recancel();
+                    }
+                }
+            }
+        }
+        var msg_buf: [512]u8 = undefined;
+        var w: Io.Writer = .fixed(&msg_buf);
+        w.print("could not read embedded file `{s}`: {t}", .{ primary, err }) catch {};
+        if (fallback) |fb| {
+            if (!std.mem.eql(u8, fb, primary) and caller_file.len > 0) {
+                w.print("\nhelp: looked for `{s}` (relative to `{s}`) and `{s}` (from site root)", .{ primary, caller_file, fb }) catch {};
+            }
+        } else if (caller_file.len > 0) {
+            w.print("\nhelp: resolved relative to `{s}`", .{caller_file}) catch {};
+        }
+        _ = lua.pushLString(w.buffered());
+        return error.EmbedFailed;
+    };
+    defer file.close(ctx.io);
+
+    var read_buf: [8192]u8 = undefined;
+    var reader = file.reader(ctx.io, &read_buf);
+    const data = reader.interface.allocRemaining(ctx.gpa, .limited(4 * 1024 * 1024)) catch |err| {
+        if (err == error.Canceled) ctx.io.recancel();
+        _ = lua.pushfString("could not read embedded file `%s`: %s", .{ resolved.ptr, @errorName(err).ptr });
+        return error.EmbedFailed;
+    };
+    defer ctx.gpa.free(data);
+
+    lua.pushValue(lua.upvalueIndex(2)); // bhp.raw
+    _ = lua.pushLString(data);
+    lua.pcall(1, 1, 0) catch return error.EmbedFailed;
+
+    if (ctx.embeds.count() < 256) cacheEmbed(lua, ctx, resolved) catch {};
+}
+
+fn cacheEmbed(lua: *const zlua.State, ctx: *LuaContext, path: []const u8) !void {
+    const owned = try ctx.gpa.dupe(u8, path);
+    errdefer ctx.gpa.free(owned);
+    try ctx.embeds.ensureUnusedCapacity(ctx.gpa, 1);
+    lua.pushValue(-1);
+    const raw_ref = lua.ref(zlua.REGISTRYINDEX);
+    ctx.embeds.putAssumeCapacityNoClobber(owned, raw_ref);
 }
 
 fn twig_component(s: ?*zlua.LuaState) callconv(.c) c_int {
@@ -2756,6 +2959,104 @@ test "LSX components can be imported via require or twig.component and used as c
         \\assert(res.body:find('<title>Board</title>', 1, true))
         \\assert(res.body:find('<link rel="stylesheet" href="/styles/fonts.css">', 1, true))
         \\assert(res.body:find('<section class="card"><h2>Chess</h2><p>Learn</p></section>', 1, true))
+        ,
+    });
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try runTests(io, gpa, arena.allocator(), site_dir);
+}
+
+test "twig.embed inlines site files as cached RawHtml for style, script, and markup" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var site_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const site_len = try tmp.dir.realPath(io, &site_path_buf);
+    const site_dir = site_path_buf[0..site_len];
+
+    try tmp.dir.createDirPath(io, "static/styles");
+    try tmp.dir.createDirPath(io, "templates");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/fonts.css",
+        .data = "@font-face { font-family: \"Open Sans\"; font-weight: 400; }",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "static/icon.svg",
+        .data = "<svg viewBox=\"0 0 10 10\"><circle r=\"5\"/></svg>",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/Fonts.lsx",
+        .data =
+        \\local twig = require("twig")
+        \\local css = twig.embed("fonts.css")
+        \\assert(tostring(css):find("Open Sans", 1, true))
+        \\return <style>{css}</style>
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/Broken.lsx",
+        .data =
+        \\local twig = require("twig")
+        \\local nope = twig.embed("missing.css")
+        \\return <style>{nope}</style>
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/index.lsx",
+        .data =
+        \\local twig = require("twig")
+        \\local Fonts = require("Fonts")
+        \\local ok_bad, err_bad = pcall(twig.embed, "../../secret.txt")
+        \\assert(not ok_bad and err_bad:find("invalid embed path", 1, true))
+        \\return <><!DOCTYPE html>
+        \\<html>
+        \\<head><Fonts /></head>
+        \\<body><span class="icon">{twig.embed("../static/icon.svg")}</span><span class="root">{twig.embed("static/icon.svg")}</span></body>
+        \\</html></>
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "templates/broken_page.lsx",
+        .data =
+        \\local Broken = require("Broken")
+        \\return <><!DOCTYPE html><html><head><Broken /></head></html></>
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.lua",
+        .data =
+        \\local twig = require("twig")
+        \\twig.get("/", function()
+        \\  return twig.render("templates/index.lsx")
+        \\end)
+        \\twig.get("/broken", function()
+        \\  local ok, err = pcall(twig.render, "templates/broken_page.lsx")
+        \\  assert(not ok)
+        \\  assert(err:find("templates/Broken.lsx:2:", 1, true), "expected Broken.lsx:2 in error, got: " .. tostring(err))
+        \\  assert(err:find("templates/missing.css", 1, true), "expected templates/missing.css in error, got: " .. tostring(err))
+        \\  return twig.text("checked")
+        \\end)
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "test.lua",
+        .data =
+        \\local client = ...
+        \\local res = client:get("/")
+        \\assert(res.status == 200)
+        \\assert(res.headers["content-type"] == "text/html; charset=utf-8")
+        \\assert(res.body:find('<style>@font-face { font-family: "Open Sans"; font-weight: 400; }</style>', 1, true))
+        \\assert(res.body:find('<span class="icon"><svg viewBox="0 0 10 10"><circle r="5"/></svg></span>', 1, true))
+        \\assert(res.body:find('<span class="root"><svg viewBox="0 0 10 10"><circle r="5"/></svg></span>', 1, true))
+        \\-- Second request exercises the embed cache.
+        \\local res2 = client:get("/")
+        \\assert(res2.status == 200 and res2.body == res.body)
+        \\-- Error inside nested component reports the component file and line.
+        \\local brk = client:get("/broken")
+        \\assert(brk.status == 200 and brk.body == "checked")
         ,
     });
 

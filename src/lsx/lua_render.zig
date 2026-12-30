@@ -8,6 +8,7 @@ extern fn lua_next(state: *zlua.LuaState, index: c_int) c_int;
 extern fn lua_rawequal(state: *zlua.LuaState, idx1: c_int, idx2: c_int) c_int;
 extern fn lua_rawget(state: *zlua.LuaState, index: c_int) c_int;
 extern fn lua_setmetatable(state: *zlua.LuaState, objindex: c_int) c_int;
+extern fn luaL_traceback(state: *zlua.LuaState, state1: *zlua.LuaState, msg: ?[*:0]const u8, level: c_int) void;
 extern fn luaL_tolstring(state: *zlua.LuaState, idx: c_int, len: ?*usize) [*:0]const u8;
 
 const max_depth = 128;
@@ -61,8 +62,10 @@ pub const RenderState = struct {
 /// registry reference to `bhp.render`.
 pub fn install(lua: *const zlua.State, state: *RenderState) zlua.Idx {
     // Metatables used as identity sentinels for raw HTML and literal attributes.
-    lua.createTable(0, 0);
+    lua.createTable(0, 1);
     const raw_html_mt = lua.getTop();
+    lua.pushCFunction(luaRawToString);
+    lua.setField(raw_html_mt, "__tostring");
     lua.createTable(0, 0);
     const literal_attr_mt = lua.getTop();
 
@@ -119,6 +122,15 @@ pub fn install(lua: *const zlua.State, state: *RenderState) zlua.Idx {
     lua.setGlobal("bhp");
     lua.pop(4); // sources, bhp, literal_attr_mt, raw_html_mt
     return render_ref;
+}
+
+fn luaRawToString(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    if (lua.getTop() >= 1 and lua.typeOf(1) == .table and lua.rawGetI(1, 1) == .string) {
+        return 1;
+    }
+    _ = lua.pushString("");
+    return 1;
 }
 
 fn luaRaw(s: ?*zlua.LuaState) callconv(.c) c_int {
@@ -327,6 +339,21 @@ fn renderRec(
     }
 }
 
+fn luaComponentMsgh(s: ?*zlua.LuaState) callconv(.c) c_int {
+    const lua: zlua.State = .{ .inner = s.? };
+    if (lua.typeOf(1) == .string) {
+        const msg = lua.toLString(1);
+        if (std.mem.indexOf(u8, msg, "\nstack traceback:") != null) {
+            return 1;
+        }
+        const zmsg = lua.checkString(1);
+        luaL_traceback(lua.inner, lua.inner, zmsg.ptr, 1);
+        return 1;
+    }
+    luaL_traceback(lua.inner, lua.inner, "Lua error", 1);
+    return 1;
+}
+
 fn renderCustom(
     lua: *const zlua.State,
     state: *RenderState,
@@ -334,10 +361,16 @@ fn renderCustom(
     raw_text: bool,
     depth: usize,
 ) RenderError!void {
+    lua.pushCFunction(luaComponentMsgh);
+    const msgh = lua.getTop();
     _ = rawGetUpKey(lua, node_idx, Up.key_func);
     _ = rawGetUpKey(lua, node_idx, Up.key_atts);
     _ = rawGetUpKey(lua, node_idx, Up.key_children);
-    lua.pcall(2, 1, 0) catch return error.LuaErrorOnStack;
+    lua.pcall(2, 1, msgh) catch {
+        lua.remove(msgh);
+        return error.LuaErrorOnStack;
+    };
+    lua.remove(msgh);
     const result_idx = lua.getTop();
     try renderRec(lua, state, result_idx, raw_text, depth + 1);
     lua.pop(1);

@@ -23,8 +23,8 @@ M.pages = {
                             "Trie-based URL routing with literal segments, `:param` captures, `*wildcard` paths, and `HEAD` fallback.",
                             "Typed request tables with decoded query parameters, URL-encoded form fields, headers, and raw bodies.",
                             "JSON encoding, decoding, and HTTP responses through `twig.json`.",
-                            "LSX templates that embed HTML tags inside Lua expressions with automatic text and attribute escaping.",
-                            "Static directory serving via `twig.static`, plus preloaded `etlua` if you prefer ERB-style templates.",
+                            "LSX templates with HTML5 void elements, inline and file-based custom components (`require` / `twig.component`), `twig.embed`, and automatic escaping.",
+                            "Automatic static serving from `static/` at `/`, custom mounts via `twig.static`, plus preloaded `etlua` if you prefer ERB-style templates.",
                             "Bundled Datastar v1.0.5 client delivery, signal decoding, and Server-Sent Events streaming.",
                             "Automatic hot reload on file changes, plus live browser reload and Rust-style diagnostics (`--debug`) during development.",
                         },
@@ -203,10 +203,7 @@ zig build test]],
                         code = [[my-site/
   config.lua        -- Optional address, port, and max_streams
   main.lua          -- Required entry point that registers routes
-  .luarc.json       -- LuaLS configuration
-  types/
-    twig.d.lua      -- Embedded Twig type definitions
-  templates/        -- LSX templates rendered by twig.render()
+  templates/        -- LSX templates & components (twig.render / require)
     index.lsx
   static/           -- Static files routed automatically at /
     style.css]],
@@ -246,31 +243,32 @@ twig --debug my-site]],
                         label = "main.lua",
                         code = [[local twig = require("twig")
 
-twig.static("/static", "static")
-
 twig.get("/", function()
     return twig.render("templates/home.lsx", { name = "world" })
-end)
+end, "home")
 
 twig.get("/hello/:name", function(request)
     return twig.render("templates/home.lsx", { name = request.params.name })
-end)]],
+end, "hello")]],
                     },
                     {
                         kind = "code",
                         lang = "lsx",
                         label = "templates/home.lsx",
-                        code = [[local props = ...
+                        code = [[local twig = require("twig")
+local props = ...
 
 return <><!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Hello</title>
+    <link rel="stylesheet" href="/style.css">
 </head>
 <body>
     <h1>Hello, { props.name }</h1>
+    <p><a href={ twig.url_for("hello", { name = "Twig" }) }>Say hello</a></p>
 </body>
 </html>
 </>]],
@@ -963,13 +961,18 @@ return <><!DOCTYPE html>
                 blocks = {
                     {
                         kind = "p",
-                        text = "Any tag starting with an uppercase letter calls a Lua function in scope with `(attrs, children)`. The function returns another LSX node.",
+                        text = "Any tag starting with an uppercase letter calls a Lua function in scope with `(props, children)`. Because the function returns an LSX node rather than a rendered string, no `twig.raw` wrapper is needed.",
+                    },
+                    {
+                        kind = "p",
+                        text = "You can define a component inline in the same template:",
                     },
                     {
                         kind = "code",
                         lang = "lsx",
-                        code = [[local function Notice(attrs, children)
-    local heading = attrs.title and <strong>{ attrs.title }</strong>
+                        label = "Inline component",
+                        code = [[local function Notice(props, children)
+    local heading = props.title and <strong>{ props.title }</strong>
     return <aside class="notice">
         { heading }
         <div>{ children }</div>
@@ -979,6 +982,95 @@ end
 return <Notice title="Warning">
     <p>Restart the server after editing config.lua.</p>
 </Notice>]],
+                    },
+                    {
+                        kind = "p",
+                        text = "Or place reusable components in their own `.lsx` files and import them with `require(\"Layout\")` (which automatically checks `Layout.lsx` and `templates/Layout.lsx`), `require(\"templates.Layout\")`, or `twig.component(\"templates/Layout.lsx\")`:",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        label = "templates/Layout.lsx",
+                        code = [[local props, children = ...
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{ props.title or "My Site" }</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+    <main>{ children }</main>
+</body>
+</html>
+</>]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        label = "templates/Card.lsx",
+                        code = [[local props, children = ...
+
+return <section class="card">
+    <h2>{ props.title }</h2>
+    { children }
+</section>]],
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        label = "templates/index.lsx",
+                        code = [[local Layout = require("Layout")
+local Card = require("Card")
+
+return <Layout title="Chess Lessons">
+    <Card title="Structured Study">
+        <p>Build intuition one endgame at a time.</p>
+    </Card>
+</Layout>]],
+                    },
+                },
+            },
+            {
+                id = "embed",
+                title = "Inlining files with twig.embed",
+                blocks = {
+                    {
+                        kind = "p",
+                        text = "Use `twig.embed(path)` to inline a local CSS, JavaScript, SVG, or HTML file directly into LSX. It returns a cached `Twig.RawHtml` value, so it works directly inside `<style>`, `<script>`, and HTML elements without needing `twig.raw`.",
+                    },
+                    {
+                        kind = "p",
+                        text = "Paths resolve relative to the calling file's directory first (supporting `./` and `../` within the site root), with a fallback to the site root for bare paths. Prefix with `/` to resolve explicitly from the site root. Embedded files are cached per worker state and automatically hot-reload whenever you save changes.",
+                    },
+                    {
+                        kind = "code",
+                        lang = "lsx",
+                        label = "templates/Layout.lsx",
+                        code = [[local twig = require("twig")
+local props, children = ...
+
+return <><!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>{ props.title }</title>
+    -- Reads templates/fonts.css next to this file
+    <style>{ twig.embed("fonts.css") }</style>
+    -- Reads static/theme.js from the site root
+    <script>{ twig.embed("/static/theme.js") }</script>
+</head>
+<body>
+    <header>
+        -- Reads static/icons/logo.svg via relative parent path
+        <span class="logo">{ twig.embed("../static/icons/logo.svg") }</span>
+    </header>
+    <main>{ children }</main>
+</body>
+</html>
+</>]],
                     },
                 },
             },
@@ -1080,10 +1172,23 @@ end)]=],
                     },
                     {
                         kind = "code",
+                        lang = "text",
+                        label = "Automatic static/ routing",
+                        code = [[my-site/static/
+  style.css                 --> GET /style.css
+  images/
+    chess-board.jpg         --> GET /images/chess-board.jpg
+  fonts/
+    open-sans.woff2         --> GET /fonts/open-sans.woff2
+  .DS_Store                 --> ignored (hidden files/folders are skipped)]],
+                    },
+                    {
+                        kind = "code",
                         lang = "lua",
+                        label = "Custom prefixes with twig.static",
                         code = [[local twig = require("twig")
 
--- Serves <site>/static/app.css at /assets/app.css
+-- Serves <site>/static/app.css at /assets/app.css (in addition to automatic /app.css)
 twig.static("/assets", "static")
 
 -- Serves <site>/public/robots.txt at /robots.txt
@@ -1429,7 +1534,7 @@ twig types > types/twig.d.lua]],
                 blocks = {
                     {
                         kind = "p",
-                        text = "Run `twig lsp` as an editor language server for `.lsx` files. It reports LSX syntax diagnostics at the exact line and column, provides completions and hover docs for `twig.*` (`twig.json`, `twig.db`, `twig.datastar`, `twig.log`), HTML tags, Datastar attributes, and local LSX components, and forwards Lua expressions to `lua-language-server` when installed.",
+                        text = "Run `twig lsp` as an editor language server for `.lsx` files. It reports LSX syntax diagnostics at the exact line and column, provides completions and hover docs for `twig.*` (`twig.embed`, `twig.component`, `twig.json`, `twig.db`, `twig.datastar`, `twig.log`), ~100 HTML5 tags (with MDN references on hover), Datastar attributes, and local/workspace LSX components (`<Layout>`, `</Layout>`), supports go-to-definition (`gd`) on components and `require` / `twig.component` / `twig.render` / `twig.embed` paths, and forwards Lua expressions to `lua-language-server` while filtering out synthetic whitespace hints.",
                     },
                 },
             },
@@ -1554,7 +1659,26 @@ journalctl --user -u twig.service -f]],
                         details = {
                             "`path`: site-relative path to an `.lsx` file (up to 4 MiB).",
                             "`props`: optional table passed as `...` into the template chunk.",
-                            "Returns an HTML `string`. Wrap with `twig.raw()` when embedding inside another LSX template.",
+                            "Returns an HTML `string`. Wrap with `twig.raw()` when inserting into another LSX template, or import the file as a component instead.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.component(path)",
+                        summary = "Load a site-relative `.lsx` file as a reusable custom component function (`<MyComp />`).",
+                        details = {
+                            "Returns `fun(props?: table, children?: any): any` from the per-worker template cache.",
+                            "You can also load `.lsx` components with `require(\"Layout\")` (resolves `Layout.lsx` or `templates/Layout.lsx`) or `require(\"templates.Layout\")`.",
+                        },
+                    },
+                    {
+                        kind = "api",
+                        signature = "twig.embed(path)",
+                        summary = "Read and cache a site file (CSS, JS, SVG, HTML) as trusted `Twig.RawHtml` for direct inlining in LSX.",
+                        details = {
+                            "Resolves relative to the calling file's directory first (supporting `./` and `../` inside the site root), with a fallback to the site root for bare paths. Prefix with `/` for explicit site-root paths.",
+                            "Works directly inside `<style>`, `<script>`, and HTML elements without `twig.raw()`. Supports `tostring(...)`.",
+                            "Cached up to 256 files per worker state and automatically refreshed on hot reload.",
                         },
                     },
                     {

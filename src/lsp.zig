@@ -28,6 +28,7 @@ const CompletionItem = struct {
 
 const twig_root_items = [_]CompletionItem{
     .{ .label = "raw", .kind = 3, .detail = "twig.raw(html: string): Twig.RawHtml", .doc = "Wrap trusted HTML so LSX renders it without escaping." },
+    .{ .label = "embed", .kind = 3, .detail = "twig.embed(path: string): Twig.RawHtml", .doc = "Read and cache a site-relative file (CSS, JS, SVG, HTML) as trusted raw content for inlining in LSX." },
     .{ .label = "render", .kind = 3, .detail = "twig.render(path: string, props?: table): string", .doc = "Compile and render a site-relative `.lsx` template to an HTML string." },
     .{ .label = "component", .kind = 3, .detail = "twig.component(path: string): fun(props?, children?): any", .doc = "Load a site-relative `.lsx` file as a reusable custom component (`<MyComp />`)." },
     .{ .label = "datastar", .kind = 9, .detail = "Twig.Datastar", .doc = "Bundled Datastar helpers (`script`, `signals`, `stream`)." },
@@ -70,14 +71,120 @@ const log_items = [_]CompletionItem{
     .{ .label = "err", .kind = 3, .detail = "twig.log.err(...)", .doc = "Alias for `twig.log.error`." },
 };
 
-const html_tags = [_][]const u8{
-    "a",      "article",  "aside",   "body",   "br",     "button", "code",   "dd",
-    "details","div",      "dl",      "dt",     "em",     "footer", "form",   "h1",
-    "h2",     "h3",       "h4",      "h5",     "h6",     "head",   "header", "hr",
-    "html",   "img",      "input",   "label",  "li",     "link",   "main",   "meta",
-    "nav",    "ol",       "option",  "p",      "pre",    "script", "section","select",
-    "span",   "strong",   "style",   "summary","table",  "tbody",  "td",     "textarea",
-    "th",     "thead",    "title",   "tr",     "ul",
+const HtmlTagDoc = struct {
+    name: []const u8,
+    doc: []const u8,
+};
+
+const html_tag_docs = [_]HtmlTagDoc{
+    .{ .name = "a", .doc = "Creates a hyperlink to web pages, files, email addresses, locations in the same page, or anything else a URL can address." },
+    .{ .name = "abbr", .doc = "Represents an abbreviation or acronym." },
+    .{ .name = "address", .doc = "Provides contact information for its nearest `<article>` or `<body>` ancestor." },
+    .{ .name = "area", .doc = "Defines an area inside an image map with predefined clickable regions." },
+    .{ .name = "article", .doc = "Represents a self-contained composition intended to be independently distributable or reusable." },
+    .{ .name = "aside", .doc = "Represents a portion of a document whose content is only indirectly related to the main content." },
+    .{ .name = "audio", .doc = "Embeds sound content in documents." },
+    .{ .name = "b", .doc = "Brings attention to text for utilitarian purposes without conveying extra importance." },
+    .{ .name = "base", .doc = "Specifies the base URL to use for all relative URLs in a document." },
+    .{ .name = "blockquote", .doc = "Indicates that the enclosed text is an extended quotation." },
+    .{ .name = "body", .doc = "Represents the content of an HTML document. There can be only one `<body>` element per document." },
+    .{ .name = "br", .doc = "Produces a line break in text." },
+    .{ .name = "button", .doc = "Interactive element activated by a user to perform a programmable action." },
+    .{ .name = "canvas", .doc = "Container for graphics drawn via scripting (2D or WebGL)." },
+    .{ .name = "caption", .doc = "Specifies the caption (or title) of a `<table>`." },
+    .{ .name = "cite", .doc = "Marks up the title of a cited creative work." },
+    .{ .name = "code", .doc = "Displays its contents styled to indicate a short fragment of computer code." },
+    .{ .name = "col", .doc = "Defines one or more columns in a column group represented by its parent `<colgroup>`." },
+    .{ .name = "colgroup", .doc = "Defines a group of columns within a `<table>`." },
+    .{ .name = "data", .doc = "Links a given piece of content with a machine-readable translation via its `value` attribute." },
+    .{ .name = "datalist", .doc = "Contains a set of `<option>` elements representing recommended choices for other controls." },
+    .{ .name = "dd", .doc = "Provides the description, definition, or value for the preceding `<dt>` term in a `<dl>`." },
+    .{ .name = "del", .doc = "Represents a range of text that has been deleted from a document." },
+    .{ .name = "details", .doc = "Creates a disclosure widget in which information is visible only when toggled open." },
+    .{ .name = "dfn", .doc = "Indicates the term being defined within the context of a definition phrase or sentence." },
+    .{ .name = "dialog", .doc = "Represents a modal or non-modal dialog box or other interactive component." },
+    .{ .name = "div", .doc = "Generic container for flow content with no inherent semantic meaning." },
+    .{ .name = "dl", .doc = "Represents a description list enclosing groups of `<dt>` terms and `<dd>` descriptions." },
+    .{ .name = "dt", .doc = "Specifies a term in a description or definition list (`<dl>`)." },
+    .{ .name = "em", .doc = "Marks text that has stress emphasis." },
+    .{ .name = "embed", .doc = "Embeds external content at the specified point in the document." },
+    .{ .name = "fieldset", .doc = "Groups several controls and labels within a web `<form>`." },
+    .{ .name = "figcaption", .doc = "Represents a caption or legend describing the rest of the contents of its parent `<figure>`." },
+    .{ .name = "figure", .doc = "Represents self-contained content, potentially with an optional `<figcaption>`." },
+    .{ .name = "footer", .doc = "Represents a footer for its nearest ancestor sectioning content or sectioning root." },
+    .{ .name = "form", .doc = "Represents a document section containing interactive controls for submitting information." },
+    .{ .name = "h1", .doc = "Represents a level-1 section heading (highest section level)." },
+    .{ .name = "h2", .doc = "Represents a level-2 section heading." },
+    .{ .name = "h3", .doc = "Represents a level-3 section heading." },
+    .{ .name = "h4", .doc = "Represents a level-4 section heading." },
+    .{ .name = "h5", .doc = "Represents a level-5 section heading." },
+    .{ .name = "h6", .doc = "Represents a level-6 section heading (lowest section level)." },
+    .{ .name = "head", .doc = "Contains machine-readable metadata about the document (title, scripts, stylesheets)." },
+    .{ .name = "header", .doc = "Represents introductory content, typically a group of introductory or navigational aids." },
+    .{ .name = "hgroup", .doc = "Represents a heading grouped with secondary content such as subheadings or taglines." },
+    .{ .name = "hr", .doc = "Represents a thematic break between paragraph-level elements." },
+    .{ .name = "html", .doc = "Represents the root (top-level element) of an HTML document." },
+    .{ .name = "i", .doc = "Represents text set off from normal text (idiomatic terms, technical terms, thoughts)." },
+    .{ .name = "iframe", .doc = "Represents a nested browsing context, embedding another HTML page into the current one." },
+    .{ .name = "img", .doc = "Embeds an image into the document." },
+    .{ .name = "input", .doc = "Creates interactive controls for web-based forms to accept data from the user." },
+    .{ .name = "ins", .doc = "Represents a range of text that has been added to a document." },
+    .{ .name = "kbd", .doc = "Represents inline text denoting textual user input from a keyboard or other input device." },
+    .{ .name = "label", .doc = "Represents a caption for an item in a user interface, associated with a form control." },
+    .{ .name = "legend", .doc = "Represents a caption for the content of its parent `<fieldset>`." },
+    .{ .name = "li", .doc = "Represents an item in an ordered (`<ol>`), unordered (`<ul>`), or `<menu>` list." },
+    .{ .name = "link", .doc = "Specifies relationships between the current document and an external resource (such as stylesheets or icons)." },
+    .{ .name = "main", .doc = "Represents the dominant content of the `<body>` of a document." },
+    .{ .name = "map", .doc = "Used with `<area>` elements to define an image map." },
+    .{ .name = "mark", .doc = "Represents text marked or highlighted for reference or notation purposes." },
+    .{ .name = "menu", .doc = "Semantic alternative to `<ul>` representing an unordered list of interactive commands." },
+    .{ .name = "meta", .doc = "Represents metadata that cannot be represented by other HTML meta-related elements (charset, viewport, description)." },
+    .{ .name = "meter", .doc = "Represents either a scalar value within a known range or a fractional value." },
+    .{ .name = "nav", .doc = "Represents a section of a page whose purpose is to provide navigation links." },
+    .{ .name = "noscript", .doc = "Defines a section of HTML to be inserted if scripting is unsupported or disabled." },
+    .{ .name = "object", .doc = "Represents an external resource treated as an image, nested browsing context, or plugin resource." },
+    .{ .name = "ol", .doc = "Represents an ordered list of items, typically rendered as a numbered list." },
+    .{ .name = "optgroup", .doc = "Creates a grouping of `<option>` elements within a `<select>`." },
+    .{ .name = "option", .doc = "Defines an item contained in a `<select>`, `<optgroup>`, or `<datalist>`." },
+    .{ .name = "output", .doc = "Container element into which a site or app can inject the results of a calculation or user action." },
+    .{ .name = "p", .doc = "Represents a paragraph." },
+    .{ .name = "picture", .doc = "Contains `<source>` elements and one `<img>` element to offer alternative versions of an image." },
+    .{ .name = "pre", .doc = "Represents preformatted text presented exactly as written in the HTML file." },
+    .{ .name = "progress", .doc = "Displays an indicator showing the completion progress of a task." },
+    .{ .name = "q", .doc = "Indicates that the enclosed text is a short inline quotation." },
+    .{ .name = "s", .doc = "Renders text with a strikethrough for things that are no longer relevant or accurate." },
+    .{ .name = "samp", .doc = "Encloses inline text representing sample (or quoted) output from a computer program." },
+    .{ .name = "script", .doc = "Embeds executable code or data (typically JavaScript)." },
+    .{ .name = "search", .doc = "Represents a part of the document containing form controls or content related to searching or filtering." },
+    .{ .name = "section", .doc = "Represents a generic standalone section of a document that does not have a more specific semantic element." },
+    .{ .name = "select", .doc = "Represents a control that provides a menu of `<option>` choices." },
+    .{ .name = "slot", .doc = "Placeholder inside a web component that you can fill with your own markup." },
+    .{ .name = "small", .doc = "Represents side-comments and small print, like copyright and legal text." },
+    .{ .name = "source", .doc = "Specifies one or more media resources for `<picture>`, `<audio>`, or `<video>`." },
+    .{ .name = "span", .doc = "Generic inline container for phrasing content with no inherent semantic meaning." },
+    .{ .name = "strong", .doc = "Indicates that its contents have strong importance, seriousness, or urgency." },
+    .{ .name = "style", .doc = "Contains style information (CSS) for a document or part of a document." },
+    .{ .name = "sub", .doc = "Specifies inline text displayed as subscript." },
+    .{ .name = "summary", .doc = "Specifies a summary, caption, or legend for a `<details>` disclosure box." },
+    .{ .name = "sup", .doc = "Specifies inline text displayed as superscript." },
+    .{ .name = "svg", .doc = "Container defining a new coordinate system and viewport for Scalable Vector Graphics." },
+    .{ .name = "table", .doc = "Represents tabular data presented in a two-dimensional table of rows and columns." },
+    .{ .name = "tbody", .doc = "Encapsulates a set of table rows (`<tr>`) indicating the body of a `<table>`." },
+    .{ .name = "td", .doc = "Defines a cell of a `<table>` that contains data." },
+    .{ .name = "template", .doc = "Holds HTML that is not rendered immediately when a page loads but can be instantiated via JavaScript." },
+    .{ .name = "textarea", .doc = "Represents a multi-line plain-text editing control." },
+    .{ .name = "tfoot", .doc = "Encapsulates a set of table rows (`<tr>`) summarizing the columns of a `<table>`." },
+    .{ .name = "th", .doc = "Defines a cell as the header of a group of table cells." },
+    .{ .name = "thead", .doc = "Encapsulates a set of table rows (`<tr>`) defining the column headers of a `<table>`." },
+    .{ .name = "time", .doc = "Represents a specific period in time (optionally with a machine-readable `datetime` attribute)." },
+    .{ .name = "title", .doc = "Defines the document's title shown in a browser's title bar or page tab." },
+    .{ .name = "tr", .doc = "Defines a row of cells in a `<table>`." },
+    .{ .name = "track", .doc = "Specifies timed text tracks (subtitles, captions) for `<audio>` or `<video>`." },
+    .{ .name = "u", .doc = "Represents inline text with a non-textual annotation." },
+    .{ .name = "ul", .doc = "Represents an unordered list of items, typically rendered as a bulleted list." },
+    .{ .name = "var", .doc = "Represents the name of a variable in a mathematical expression or programming context." },
+    .{ .name = "video", .doc = "Embeds a media player which supports video playback into the document." },
+    .{ .name = "wbr", .doc = "Represents a word break opportunity." },
 };
 
 const attr_items = [_]CompletionItem{
@@ -371,6 +478,10 @@ pub fn run(io: Io, gpa: Allocator) !void {
                 if (ctx) |c| {
                     const offset = lineColToOffset(c.text, c.line, c.col);
                     if (try buildComponentHover(io, arena, shared.root_path, c.uri, c.text, offset)) |hover| {
+                        try sendClientResult(arena, &shared, id, hover);
+                        continue;
+                    }
+                    if (try buildHtmlTagHover(arena, c.text, offset)) |hover| {
                         try sendClientResult(arena, &shared, id, hover);
                         continue;
                     }
@@ -1425,12 +1536,12 @@ fn buildMarkupCompletions(
         if (root_path) |root| {
             try appendWorkspaceComponents(io, arena, root, out, &first, &seen);
         }
-        for (html_tags) |tag| {
+        for (html_tag_docs) |tag| {
             try appendCompletionItem(arena, out, &first, .{
-                .label = tag,
+                .label = tag.name,
                 .kind = 10,
-                .detail = "HTML element",
-                .doc = "",
+                .detail = if (isVoidElement(tag.name)) "HTML void element" else "HTML element",
+                .doc = tag.doc,
             });
         }
     } else if (inOpenTagAttrs(prefix_slice)) {
@@ -1573,6 +1684,16 @@ const ResolvedTarget = union(enum) {
 
 fn resolveLsxFileSpec(io: Io, arena: Allocator, root_path: []const u8, spec: []const u8) ?struct { abs: []const u8, rel: []const u8 } {
     if (spec.len == 0) return null;
+    // Direct site-relative file (e.g. `twig.embed("static/styles/fonts.css")`).
+    if (std.mem.indexOfScalar(u8, spec, '/') != null) {
+        const direct_abs = std.fs.path.join(arena, &.{ root_path, spec }) catch null;
+        if (direct_abs) |abs| {
+            if (Io.Dir.cwd().statFile(io, abs, .{}) catch null != null) {
+                const owned_rel = arena.dupe(u8, spec) catch return null;
+                return .{ .abs = abs, .rel = owned_rel };
+            }
+        }
+    }
     const base = if (std.mem.endsWith(u8, spec, ".lsx")) spec[0 .. spec.len - ".lsx".len] else spec;
     if (base.len == 0) return null;
 
@@ -1596,6 +1717,53 @@ fn resolveLsxFileSpec(io: Io, arena: Allocator, root_path: []const u8, spec: []c
             const owned_rel = arena.dupe(u8, cand) catch continue;
             return .{ .abs = abs, .rel = owned_rel };
         }
+    }
+    return null;
+}
+
+fn htmlTagAtOffset(source: []const u8, offset: usize) ?[]const u8 {
+    if (source.len == 0) return null;
+    const clamped = @min(offset, source.len - 1);
+    var start = clamped;
+    while (start > 0 and (std.ascii.isAlphanumeric(source[start - 1]) or source[start - 1] == '-')) start -= 1;
+    var end = clamped;
+    while (end < source.len and (std.ascii.isAlphanumeric(source[end]) or source[end] == '-')) end += 1;
+    if (end <= start) return null;
+    if (source[start] < 'a' or source[start] > 'z') return null;
+
+    if (start >= 1 and source[start - 1] == '<') return source[start..end];
+    if (start >= 2 and source[start - 1] == '/' and source[start - 2] == '<') return source[start..end];
+    return null;
+}
+
+fn buildHtmlTagHover(arena: Allocator, source: []const u8, offset: usize) !?[]const u8 {
+    const tag = htmlTagAtOffset(source, offset) orelse return null;
+    for (html_tag_docs) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.name, tag)) {
+            const sig = if (isVoidElement(entry.name))
+                try std.fmt.allocPrint(arena, "<{s}>", .{entry.name})
+            else
+                try std.fmt.allocPrint(arena, "<{s}></{s}>", .{ entry.name, entry.name });
+            const void_note = if (isVoidElement(entry.name)) " *(void element)*" else "";
+            const md = try std.fmt.allocPrint(
+                arena,
+                "```html\n{s}\n```\n\n{s}{s}\n\n[MDN Reference](https://developer.mozilla.org/en-US/docs/Web/HTML/Element/{s})",
+                .{ sig, entry.doc, void_note, entry.name },
+            );
+            var buf: std.ArrayList(u8) = .empty;
+            try buf.appendSlice(arena, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+            try appendJsonString(arena, &buf, md);
+            try buf.appendSlice(arena, "}}");
+            return buf.items;
+        }
+    }
+    if (std.mem.indexOfScalar(u8, tag, '-') != null) {
+        const md = try std.fmt.allocPrint(arena, "```html\n<{s}></{s}>\n```\n\nCustom HTML element.", .{ tag, tag });
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(arena, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+        try appendJsonString(arena, &buf, md);
+        try buf.appendSlice(arena, "}}");
+        return buf.items;
     }
     return null;
 }
@@ -1633,7 +1801,8 @@ fn stringCallSpecAtOffset(source: []const u8, offset: usize) ?[]const u8 {
                 const before = std.mem.trimEnd(u8, source[line_start..i], " \t");
                 if (std.mem.endsWith(u8, before, "require(") or
                     std.mem.endsWith(u8, before, "twig.component(") or
-                    std.mem.endsWith(u8, before, "twig.render("))
+                    std.mem.endsWith(u8, before, "twig.render(") or
+                    std.mem.endsWith(u8, before, "twig.embed("))
                 {
                     return source[str_start..str_end];
                 }
@@ -1655,6 +1824,19 @@ fn resolveComponentTarget(
 ) ?ResolvedTarget {
     if (root_path) |root| {
         if (stringCallSpecAtOffset(source, offset)) |spec| {
+            // Try relative to the current document's directory first (for `twig.embed("fonts.css")` etc.).
+            if (std.mem.startsWith(u8, doc_uri, "file://")) {
+                const doc_path = doc_uri["file://".len..];
+                if (std.mem.lastIndexOfScalar(u8, doc_path, '/')) |slash| {
+                    const doc_dir = doc_path[0..slash];
+                    const rel_abs = std.fs.path.join(arena, &.{ doc_dir, spec }) catch null;
+                    if (rel_abs) |abs| {
+                        if (Io.Dir.cwd().statFile(io, abs, .{}) catch null != null) {
+                            return .{ .file = .{ .abs_path = abs, .rel_path = spec, .name = null } };
+                        }
+                    }
+                }
+            }
             if (resolveLsxFileSpec(io, arena, root, spec)) |found| {
                 return .{ .file = .{ .abs_path = found.abs, .rel_path = found.rel, .name = null } };
             }
@@ -2100,6 +2282,18 @@ test "LSP detects imported and workspace LSX components for completion, hover, a
     const req_pos = std.mem.indexOf(u8, src, "\"Skeleton\"").? + 2;
     const def_req = (try buildComponentDefinition(io, arena, root, "file:///site/templates/index.lsx", src, req_pos)).?;
     try std.testing.expect(std.mem.indexOf(u8, def_req, "/templates/Skeleton.lsx") != null);
+
+    // Hover on HTML opening, closing, and void tags returns MDN-style HTML docs.
+    const html_src = "return <head><meta charset=\"utf-8\"><main>hi</main></head>";
+    const meta_pos = std.mem.indexOf(u8, html_src, "<meta").? + 2;
+    const meta_hover = (try buildHtmlTagHover(arena, html_src, meta_pos)).?;
+    try std.testing.expect(std.mem.indexOf(u8, meta_hover, "void element") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta_hover, "Element/meta") != null);
+
+    const main_close_pos = std.mem.indexOf(u8, html_src, "</main>").? + 3;
+    const main_hover = (try buildHtmlTagHover(arena, html_src, main_close_pos)).?;
+    try std.testing.expect(std.mem.indexOf(u8, main_hover, "<main></main>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, main_hover, "Element/main") != null);
 }
 
 test "LSP filters trailing-space diagnostics from projected LSX virtual buffers" {
